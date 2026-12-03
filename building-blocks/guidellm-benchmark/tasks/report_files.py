@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Save a GuideLLM call's two returned files at the paths requested by its caller."""
+"""Save a GuideLLM run's named reports or its complete sweep bundle."""
 
 import argparse
 import json
@@ -55,6 +55,15 @@ def main():
         source = Path("inputs") / args.task / "exports"
     elif (source / "outputs.json").is_file():
         fields = json.loads((source / "outputs.json").read_text())
+    manifest = source / "sweep.json"
+    if manifest.is_file() and json.loads(manifest.read_text())["is_sweep"]:
+        if args.csv_output or args.html_output:
+            parser.error("Set sweep report names with the workflow's csv_output and html_output parameters")
+        files = {"index": manifest, "bundle": source / "sweep.zip"}
+        destinations = {key: args.output_dir / path.name for key, path in files.items()}
+        copy_reports(files, destinations)
+        print(json.dumps({key: str(path) for key, path in destinations.items()}))
+        return
     for key in ("csv_output", "html_output"):
         if getattr(args, key) is not None:
             fields[key] = getattr(args, key)

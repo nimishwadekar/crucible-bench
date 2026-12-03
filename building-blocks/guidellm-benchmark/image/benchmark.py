@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path.cwd())
     parser.add_argument("--csv-output", type=Path, default=Path("benchmarks.csv"))
     parser.add_argument("--html-output", type=Path, default=Path("benchmarks.html"))
+    parser.add_argument("--json-output", type=Path, help="write the full native GuideLLM report")
     args = parser.parse_args()
     url = urlsplit(args.endpoint)
     if url.scheme not in ("http", "https") or not url.hostname or url.username is not None:
@@ -39,8 +40,11 @@ def main():
     ]
     if args.tokenizer:
         command += ["--tokenizer", json.dumps({"kind": "huggingface_auto", "model": args.tokenizer})]
-    for kind in ("csv", "html"):
-        path = args.output_dir / getattr(args, f"{kind}_output")
+    for kind in ("csv", "html", "json"):
+        output = getattr(args, f"{kind}_output")
+        if output is None:
+            continue
+        path = args.output_dir / output
         path.parent.mkdir(parents=True, exist_ok=True)
         command += ["--output", json.dumps({"kind": kind, "path": str(path.resolve())})]
     os.execvp(command[0], command)

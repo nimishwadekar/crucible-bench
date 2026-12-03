@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import uuid
 
 from report_files import report_paths
+from sweep import AXES, points
 from waldorf import KUBECONFIG, waldorf_reports
 
 
@@ -42,9 +44,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint-from", nargs=2, metavar=("TASK", "FIELD"),
                         help="use a dependency's emitted endpoint in a larger graph")
+    parser.add_argument("--point", type=int, default=1, help="one-based sweep point")
     options = parser.parse_args()
     inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
     params = inputs["params"]
+    if options.point < 1:
+        parser.error("--point must be positive")
+    point = next(islice(points(params), options.point - 1, None), None)
+    if point is None:
+        parser.error("--point exceeds the configured sweep")
     if options.endpoint_from:
         task, field = options.endpoint_from
         endpoint = inputs[task][field]
@@ -53,12 +61,17 @@ def main():
     output_dir = Path("reports")
     requested = report_paths(output_dir, params)
     names = {f"{kind}_output": path.relative_to(output_dir).as_posix() for kind, path in requested.items()}
+    # The JSON file shares the remote results directory with caller-selected paths.
+    occupied = {Path(name).parts[0] for name in names.values()}
+    raw_name = next(n for n in ("benchmarks.json", "guidellm.json", "requests.json") if n not in occupied)
     image = json.loads(Path("inputs/build/results/build.json").read_text())["image"]
     name = f"guidellm-{uuid.uuid4().hex[:16]}"
-    args = [endpoint, "--output-dir", "/results"]
+    args = [endpoint, "--output-dir", "/results", "--json-output", raw_name]
     for key, value in names.items():
         args.extend(["--" + key.replace("_", "-"), value])
-    for key in ("isl", "osl", "mc", "seconds", "model", "tokenizer"):
+    for key, value in point.items():
+        args.extend(["--" + key, str(value)])
+    for key in ("seconds", "model", "tokenizer"):
         if params.get(key):
             args.extend(["--" + key, str(params[key])])
     resources = {"cpu": "2", "memory": "4Gi"}
@@ -82,18 +95,27 @@ def main():
     if not namespace and (pull_secret or KUBECONFIG.is_file()):
         sys.exit("Supply target_namespace for a Waldorf launch.")
     target = {"target_namespace": namespace} if namespace else {"queue": params["queue"]}
-    print(f"Submitting {name} to {namespace or params['queue']} using {image}", file=sys.stderr, flush=True)
+    print(f"Point {options.point} {point}: submitting {name} to {namespace or params['queue']} using {image}",
+          file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=".") as temp, ExitStack() as job_lifetime:
         directory = Path(temp)
         sources = report_paths(directory, names)
+        sources["json"] = directory / raw_name
         if namespace:
             job_lifetime.enter_context(waldorf_reports(job, namespace, pull_secret, directory, sources))
         else:
             run_pirate(job, params["queue"], params["seconds"] + 3000, directory, sources)
-        for kind, path in report_paths(output_dir, {}).items():
+        canonical = report_paths(output_dir, {})
+        canonical["json"] = output_dir / "benchmarks.json"
+        for kind, path in canonical.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             sources[kind].replace(path)
         (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
+        metadata = {"point": options.point, **point, "seconds": params["seconds"], "endpoint": endpoint,
+                    "is_sweep": any(params.get(axis + "_values") for axis in AXES),
+                    "image": image, "job": name, **target, "model": params.get("model", ""),
+                    "tokenizer": params.get("tokenizer", "")}
+        (output_dir / "point.json").write_text(json.dumps(metadata) + "\n")
     print(json.dumps({"job": name, **target}))
 
 
