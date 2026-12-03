@@ -38,6 +38,11 @@ def main() -> None:
     plan = inputs["plan_configs"]
     config = plan["config_details"][item]
 
+    # Instances share the workspace (buildit's context must live inside it),
+    # so every write is namespaced under the config id.
+    results = Path("results") / item
+    results.mkdir(parents=True, exist_ok=True)
+
     build_args = {
         "BASE_IMAGE": plan["base_image"],
         "UCX_REPO": params["ucx_repo"],
@@ -48,12 +53,15 @@ def main() -> None:
         "NIXL_REF": plan["nixl_ref"],
     }
 
-    Path("results").mkdir(exist_ok=True)
     built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600",
                     *sum((["--build-arg", f"{k}={v}"] for k, v in build_args.items()), []))
     if built.get("status") != "succeeded" or not built.get("build_id"):
         sys.exit(f"Buildit did not confirm a successful build: {built}")
-    Path("results/buildit.log").write_text(str(built.get("log_tail") or "") + "\n")
+    log_tail = str(built.get("log_tail") or "")
+    (results / "buildit.log").write_text(log_tail + "\n")
+    # The declared fixed path: instances share the workspace, so this is the
+    # last writer's copy; the per-instance file above is the real evidence.
+    Path("results/buildit.log").write_text(log_tail + "\n")
 
     published = buildit("push", built["build_id"])
     image = published.get("image", "")
@@ -69,6 +77,7 @@ def main() -> None:
         "build_id": built["build_id"],
         "image": image,
     }
+    (results / "build.json").write_text(json.dumps(record, indent=2) + "\n")
     Path("results/build.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record))
 

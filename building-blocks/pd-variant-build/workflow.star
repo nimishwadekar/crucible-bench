@@ -44,7 +44,6 @@ build = command(
     run = "python3 tasks/build.py",
     depends_on = [plan],
     over = each(plan.configs, max = 8),
-    isolated = True,
     required = False,
     timeout = "75m",
     emits = {
@@ -67,7 +66,6 @@ verify = command(
     depends_on = [build],
     over = each(plan.configs, max = 8),
     join = "settled",
-    isolated = True,
     required = False,
     timeout = "20m",
     emits = {

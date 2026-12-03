@@ -82,7 +82,9 @@ def main() -> None:
     config = built["config"]
     ucx_ref = built["ucx_ref"]
 
-    Path("results").mkdir(exist_ok=True)
+    # Instances share the workspace; namespace every write under the config id.
+    results = Path("results") / item
+    results.mkdir(parents=True, exist_ok=True)
     # buildit run: a fresh container of the build, command as argv after --.
     # The probe rides inline (-c); workspace files are not visible in the container.
     run = buildit("run", build_id, "--timeout", "600", "--", "python3", "-c", PROBE)
@@ -115,15 +117,19 @@ def main() -> None:
         "nixl_version": facts.get("nixl_version"),
         "ucx_load_path": ucx_load_path,
     }
-    Path("results/verify.json").write_text(json.dumps(record, indent=2) + "\n")
-    Path("results/VERSIONS.md").write_text(
+    versions_md = (
         f"# {config}\n\n"
-        f"- image: `{image}`\n"
+        f"- image: `{built['image']}`\n"
         f"- ucx_ref: `{ucx_ref}`\n"
         f"- ucx_info: `{facts.get('ucx_info')}`\n"
         f"- loaded libucp: `{ucx_load_path}` (version {found or 'unknown'})\n"
         f"- nixl: `{facts.get('nixl_version')}`\n"
     )
+    (results / "verify.json").write_text(json.dumps(record, indent=2) + "\n")
+    (results / "VERSIONS.md").write_text(versions_md)
+    # The declared fixed paths: last writer's copy; per-instance files are the evidence.
+    Path("results/verify.json").write_text(json.dumps(record, indent=2) + "\n")
+    Path("results/VERSIONS.md").write_text(versions_md)
     print(json.dumps({k: record[k] for k in ("config", "ucx_version", "nixl_version", "ucx_load_path")}))
 
 
