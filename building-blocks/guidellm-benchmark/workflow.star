@@ -50,7 +50,8 @@ verify = evaluate(
     emits = {"successful": "integer", "errored": "integer", "incomplete": "integer",
              "csv_output": "string", "html_output": "string", "point_count": "integer"},
     # A parent's calls.lock pins the file keys on the result task.
-    emits_files = ["exports/benchmarks.csv", "exports/benchmarks.html", "exports/sweep.json", "exports/sweep.zip"],
+    emits_files = ["exports/benchmarks.csv", "exports/benchmarks.html", "exports/sweep.json", "exports/sweep.zip",
+                   "exports/dashboard.json"],
 )
 
 workflow(type = "playbook", tasks = [build] + benches + [verify], result = verify)

@@ -14,6 +14,36 @@ from report_files import copy_reports, report_paths
 from sweep import AXES, points
 
 
+def dashboard_point(document, preview_limit, raw_bytes, settings):
+    # The Report pane accepts 8 MiB per input and 100 KB per Markdown block.
+    # Stream the indented representation so a large request log is never pretty-printed in full.
+    fragments = []
+    remaining = preview_limit
+    truncated = False
+    for fragment in json.JSONEncoder(indent=2, ensure_ascii=True).iterencode(document):
+        fragments.append(fragment[:remaining])
+        if len(fragment) > remaining:
+            truncated = True
+            break
+        remaining -= len(fragment)
+
+    measurements = []
+    for benchmark in document["benchmarks"]:
+        metrics = benchmark.get("metrics") if isinstance(benchmark, dict) else None
+        means = {}
+        for key in ("output_tokens_per_second", "time_to_first_token_ms"):
+            breakdown = metrics.get(key) if isinstance(metrics, dict) else None
+            successful = breakdown.get("successful") if isinstance(breakdown, dict) else None
+            if not isinstance(successful, dict) or successful.get("count") == 0:
+                continue
+            mean = successful.get("mean")
+            if type(mean) in (int, float) and abs(mean) <= 1e15:
+                means[key] = mean
+        measurements.append(means)
+    return {**settings, "measurements": measurements, "preview": "".join(fragments),
+            "truncated": truncated, "raw_bytes": raw_bytes}
+
+
 def report_counts(reports):
     with reports["csv"].open(newline="") as source:
         rows = list(csv.reader(source))
@@ -35,6 +65,10 @@ def report_counts(reports):
 
 def export_sweep(export, params):
     index = []
+    dashboard = []
+    workloads = list(points(params))
+    # Formatted previews use ASCII; even after JSON escaping they share at most 4 MiB.
+    preview_limit = min(48_000, (2 * 1024 * 1024) // len(workloads))
     totals = {"successful": 0, "incomplete": 0, "errored": 0}
     names = {f"{kind}_output": path.as_posix() for kind, path in report_paths(Path("."), params).items()}
     export.mkdir(parents=True, exist_ok=True)
@@ -42,7 +76,7 @@ def export_sweep(export, params):
         staged = Path(temp)
         with ZipFile(staged / "sweep.zip", "w", compression=ZIP_DEFLATED, compresslevel=1,
                      strict_timestamps=False) as archive:
-            for number, expected in enumerate(points(params), 1):
+            for number, expected in enumerate(workloads, 1):
                 task = "bench" if number == 1 else f"bench_{number}"
                 directory = Path("inputs") / task / "reports"
                 reports = report_paths(directory, {})
@@ -55,10 +89,12 @@ def export_sweep(export, params):
                         raise ValueError("GuideLLM recorded zero successful requests")
                     raw = directory / "benchmarks.json"
                     with raw.open() as stream:
-                        benchmarks = json.load(stream)["benchmarks"]
-                    if not isinstance(benchmarks, list) or not benchmarks:
+                        document = json.load(stream)
+                    if not isinstance(document["benchmarks"], list) or not document["benchmarks"]:
                         raise ValueError("GuideLLM JSON contains no benchmarks")
-                    del benchmarks
+                    dashboard.append(dashboard_point(document, preview_limit, raw.stat().st_size,
+                                                     {"point": number, **expected, "counts": counts}))
+                    del document
                 except (KeyError, TypeError, OSError, ValueError) as error:
                     raise ValueError(f"{task}, point {number} {expected}: {error}") from error
                 prefix = f"points/{number:04d}"
@@ -76,6 +112,7 @@ def export_sweep(export, params):
             content = json.dumps(manifest, indent=2) + "\n"
             archive.writestr("sweep.json", content)
         (staged / "sweep.json").write_text(content)
+        (staged / "dashboard.json").write_text(json.dumps({"points": dashboard}, separators=(",", ":")))
         for path in staged.iterdir():
             path.replace(export / path.name)
     return {"pass": True, "point_count": len(index), **totals, **names}

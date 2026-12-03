@@ -1,0 +1,17 @@
+edition = 2
+
+[dispatch]
+target = "pirate"
+
+[workspace]
+inject = ["image", "tasks"]
+
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "Benchmark an existing vLLM endpoint and record the GuideLLM reports."
+
+[workflow]
+type = "playbook"
+file = "workflow.star"
+servers = ["kueue"]
