@@ -18,7 +18,7 @@ ARG NIXL_REF=v1.4.1
 # Build toolchain and CUDA dev headers. The runtime base (nvidia/cuda base-ubuntu)
 # carries runtime libs only; the dev packages come from NVIDIA's apt repo already
 # configured in the image. $CUDA_VERSION is set by the base image (13.0.x).
-# cuda-nvml-devel: UCX's CUDA support requires nvml.h (GPU fabric discovery).
+# cuda-nvml-dev: UCX's CUDA support requires nvml.h (GPU fabric discovery).
 RUN set -eux; \
     v=$(echo "$CUDA_VERSION" | cut -d. -f1,2 | tr . -); \
     apt-get update --error-on=any; \
@@ -26,7 +26,7 @@ RUN set -eux; \
         git build-essential autoconf automake libtool cmake pkg-config \
         python3-dev python3-pip \
         libibverbs-dev libnuma-dev libnl-3-dev libnl-route-3-dev \
-        cuda-nvrtc-dev-$v cuda-cudart-dev-$v cuda-nvml-devel-$v; \
+        cuda-nvrtc-dev-$v cuda-cudart-dev-$v cuda-nvml-dev-$v; \
     rm -rf /var/lib/apt/lists/*
 
 # 1. UCX from source -> /opt/ucx, using NIXL CI's own configure flags so the
