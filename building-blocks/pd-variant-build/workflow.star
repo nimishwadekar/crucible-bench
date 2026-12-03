@@ -35,7 +35,7 @@ plan = command(
     name = "plan_configs",
     run = "python3 tasks/plan.py",
     timeout = "5m",
-    emits = {"configs": "list", "config_details": "object", "base_image": "string", "nixl_ref": "string"},
+    emits = {"configs": "list", "config_details": "object", "base_image": "string", "nixl_repo": "string", "nixl_ref": "string", "ucx_repo": "string"},
     emits_files = ["results/plan.json"],
 )
 

@@ -85,7 +85,7 @@ def main() -> None:
         "config_details": {c["config"]: c for c in configs},
     }
     Path("results/plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-    print(json.dumps({"configs": plan["configs"], "config_details": plan["config_details"], "base_image": base_image, "nixl_ref": nixl_ref}))
+    print(json.dumps(plan))
 
 
 if __name__ == "__main__":
