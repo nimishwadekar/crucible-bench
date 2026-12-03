@@ -45,12 +45,19 @@ def selected_context_name(config):
     raise ValueError("The target kubeconfig must identify a single default target")
 
 
-def kubeconfig_token(credentials):
-    if credentials.get("token"):
+def kubeconfig_token(credentials, *, force_refresh=False):
+    if credentials.get("token") and not force_refresh:
         return credentials["token"]
     plugin = credentials.get("exec")
     if not plugin:
+        if force_refresh:
+            raise ValueError("A forced refresh requires the kubectl oidc-login exec plugin")
         raise ValueError("The kubeconfig needs a bearer token or an exec credential plugin")
+    command = [plugin["command"], *(plugin.get("args") or [])]
+    if force_refresh:
+        if Path(command[0]).name != "kubectl" or command[1:3] != ["oidc-login", "get-token"]:
+            raise ValueError("A forced refresh requires the kubectl oidc-login exec plugin")
+        command.append("--force-refresh")
 
     environment = os.environ.copy()
     environment.update({item["name"]: item["value"] for item in (plugin.get("env") or [])})
@@ -61,12 +68,12 @@ def kubeconfig_token(credentials):
     })
     try:
         result = subprocess.run(
-            [plugin["command"], *(plugin.get("args") or [])],
+            command,
             check=True,
             capture_output=True,
             text=True,
             env=environment,
-            timeout=60,
+            timeout=120 if force_refresh else 60,
         )
         token = json.loads(result.stdout)["status"]["token"]
         if isinstance(token, str) and token:
@@ -76,7 +83,7 @@ def kubeconfig_token(credentials):
     raise RuntimeError("The kubeconfig credential plugin returned an empty bearer token")
 
 
-def export_kubeconfig(path, namespace):
+def export_kubeconfig(path, namespace, *, force_refresh=False):
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", namespace):
         raise ValueError("Invalid target namespace")
     kubectl = ["kubectl", "--kubeconfig", path]
@@ -87,7 +94,7 @@ def export_kubeconfig(path, namespace):
     ]))
     prepared["contexts"][0]["context"]["namespace"] = namespace
     user = prepared["users"][0]
-    user["user"] = {"token": kubeconfig_token(user["user"])}
+    user["user"] = {"token": kubeconfig_token(user["user"], force_refresh=force_refresh)}
     print(json.dumps(prepared))
 
 
@@ -295,13 +302,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--export-kubeconfig", metavar="PATH", help="Prepare a local kubeconfig for the Crucible secret")
     parser.add_argument("--namespace", help="Namespace to set in the prepared kubeconfig")
+    parser.add_argument("--force-refresh", action="store_true", help="Force the Waldorf OIDC plugin to refresh its token")
     args = parser.parse_args()
     try:
         if args.export_kubeconfig:
             if not args.namespace:
                 parser.error("--namespace is required with --export-kubeconfig")
-            export_kubeconfig(args.export_kubeconfig, args.namespace)
+            export_kubeconfig(args.export_kubeconfig, args.namespace, force_refresh=args.force_refresh)
         else:
+            if args.force_refresh:
+                parser.error("--force-refresh requires --export-kubeconfig")
             main()
     except (RuntimeError, ValueError, OSError, http.client.HTTPException, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

@@ -32,10 +32,10 @@ anonymous pull limit. Each image build has a 60-minute buildit timeout and a
 Static pack checks:
 
 ```sh
-crucible check --manifest pack/crucible.toml
+crucible check --manifest building-blocks/ucx-build/crucible.toml
 crucible plan compile-workflow \
-  --file pack/workflow.star \
-  --manifest pack/crucible.toml
+  --file building-blocks/ucx-build/workflow.star \
+  --manifest building-blocks/ucx-build/crucible.toml
 ```
 
 ## Status: what works and what does not

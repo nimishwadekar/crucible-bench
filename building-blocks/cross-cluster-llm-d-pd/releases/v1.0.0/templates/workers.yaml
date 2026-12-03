@@ -1,0 +1,136 @@
+{{- $name := printf "%s-workers" .Release.Name -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: disaggregatedset.x-k8s.io/v1
+kind: DisaggregatedSet
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  slices: 1
+  roles:
+  {{- range $role := list "prefill" "decode" }}
+  {{- $decode := eq $role "decode" }}
+  {{- $port := ternary 8200 8000 $decode }}
+    - name: {{ $role }}
+      spec:
+        replicas: 1
+        groupIdentity: Hash
+        rolloutStrategy:
+          rollingUpdateConfiguration:
+            maxSurge: 0
+            maxUnavailable: 1
+        leaderWorkerTemplate:
+          size: 1
+          workerTemplate:
+            metadata:
+              labels:
+                app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+                llm-d.ai/role: {{ $role }}
+            spec:
+              serviceAccountName: {{ $name }}
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                fsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              {{- if $decode }}
+              initContainers:
+                - name: routing-proxy
+                  image: {{ $.Values.sidecarImage }}
+                  restartPolicy: Always
+                  args:
+                    - --port=8000
+                    - --kv-connector=nixlv2
+                    - --secure-serving=false
+                  ports:
+                    - name: sidecar
+                      containerPort: 8000
+                  readinessProbe:
+                    tcpSocket:
+                      port: sidecar
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop: [ALL]
+              {{- end }}
+              containers:
+                - name: modelserver
+                  image: {{ $.Values.engineImage }}
+                  command: [vllm, serve]
+                  args:
+                    - {{ $.Values.model | quote }}
+                    - {{ printf "--revision=%s" $.Values.modelRevision | quote }}
+                    - {{ printf "--port=%d" $port | quote }}
+                    - --tensor-parallel-size=1
+                    - --max-model-len=4096
+                    - --block-size=128
+                    - --enforce-eager
+                    - --kv-transfer-config
+                    - {{ dict "kv_connector" "NixlConnector" "kv_role" (ternary "kv_consumer" "kv_producer" $decode) "kv_buffer_device" "cuda" "kv_connector_extra_config" (dict "backends" (list "UCX")) | toJson | quote }}
+                  env:
+                    - name: HOME
+                      value: /workspace
+                    - name: HF_HOME
+                      value: /workspace/huggingface
+                    - name: UCX_TLS
+                      value: tcp,cuda_copy,cuda_ipc
+                    - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                      value: "5600"
+                    - name: VLLM_HTTP_TIMEOUT_KEEP_ALIVE
+                      value: "120"
+                  ports:
+                    - name: modelserver
+                      containerPort: {{ $port }}
+                    - name: nixl
+                      containerPort: 5600
+                  resources:
+                    requests:
+                      cpu: "2"
+                      memory: 8Gi
+                      nvidia.com/gpu: "1"
+                    limits:
+                      memory: 12Gi
+                      nvidia.com/gpu: "1"
+                  startupProbe:
+                    httpGet:
+                      path: /v1/models
+                      port: modelserver
+                    periodSeconds: 10
+                    timeoutSeconds: 3
+                    failureThreshold: 120
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: modelserver
+                    periodSeconds: 5
+                    timeoutSeconds: 3
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop: [ALL]
+                  volumeMounts:
+                    - name: workspace
+                      mountPath: /workspace
+                    - name: shm
+                      mountPath: /dev/shm
+              volumes:
+                - name: workspace
+                  emptyDir: {}
+                - name: shm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 1Gi
+  {{- end }}

@@ -1,0 +1,21 @@
+edition = 2
+
+[workspace]
+inject = ["deploy.py", "probe.py", "releases"]
+
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "Deploy and verify llm-d prefill/decode inference on a target Kubernetes cluster."
+
+[dispatch]
+target = "pirate"
+
+[[secret]]
+name = "target-kubeconfig"
+kind = "kubeconfig"
+path = "/var/run/crucible-target/kubeconfig"
+
+[workflow]
+type = "playbook"
+file = "workflow.star"

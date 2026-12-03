@@ -1,4 +1,4 @@
-# Cross-cluster smoke test
+# Cross-cluster pod deploy
 
 Crucible runs the playbook on `pirate`. A command task creates a Job and an image pull Secret in the target cluster. The Job starts one CPU-only pod once the Secret is in place. The pod pulls an external image and prints `crucible-cross-cluster-ok`. The task verifies the marker, saves `pod.log`, and confirms the Job, pod, and Secret are gone before reporting success. [Kubernetes image pull secrets](https://kubernetes.io/docs/concepts/containers/images/#specifying-imagepullsecrets-on-a-pod)
 
@@ -42,11 +42,11 @@ export SMOKE_NAMESPACE="rajjoshi-dev"
 set -o pipefail
 
 kubectl --kubeconfig "$SMOKE_KUBECONFIG" auth can-i create jobs.batch -n "$SMOKE_NAMESPACE" &&
-  python3 examples/cross-cluster-smoke/smoke.py --export-kubeconfig "$SMOKE_KUBECONFIG" \
+  python3 building-blocks/cross-cluster-pod-deploy/smoke.py --export-kubeconfig "$SMOKE_KUBECONFIG" \
     --namespace "$SMOKE_NAMESPACE" | pbcopy
 ```
 
-Before launching, open **Secrets** in Crucible, edit the existing `${SMOKE_DRAFT}-kubeconfig` secret, paste the clipboard contents, and save. For `raj-cross-cluster-smoke`, edit `raj-cross-cluster-smoke-kubeconfig`. Saving creates a new version under the same binding. Clear the clipboard with `pbcopy </dev/null`.
+Before launching, open **Secrets** in Crucible, edit the existing `${SMOKE_DRAFT}-kubeconfig` secret, paste the clipboard contents, and save. Saving creates a new version under the same binding. Clear the clipboard with `pbcopy </dev/null`.
 
 Clusters whose kubeconfigs already contain a valid bearer token can skip this Waldorf OIDC step.
 
@@ -55,7 +55,7 @@ Clusters whose kubeconfigs already contain a valid bearer token can skip this Wa
 From the repository root, export the draft ID, existing target namespace, and target kubeconfig path. These commands use the Waldorf kubeconfig. Set `SMOKE_IMAGE` for a one-run image override and `SMOKE_REGISTRY_AUTHFILE` when preparing private registry credentials.
 
 ```sh
-export SMOKE_DRAFT="yourname-cross-cluster-smoke"
+export SMOKE_DRAFT="yourname-cross-cluster-pod-deploy"
 export SMOKE_NAMESPACE="your-test-namespace"
 
 export SMOKE_KUBECONFIG="$HOME/.kube/config.waldorf"
@@ -69,11 +69,11 @@ Use a kubeconfig scoped to the target namespace permissions above for shared run
 For a first-time Waldorf setup, run the OIDC permission check above before creating the kubeconfig secret.
 
 ```sh
-crux draft-create "$SMOKE_DRAFT" --description "Cross-cluster smoke test"
-crux draft-push "$SMOKE_DRAFT" examples/cross-cluster-smoke --base-version 1
+crux draft-create "$SMOKE_DRAFT" --description "Cross-cluster pod deploy"
+crux draft-push "$SMOKE_DRAFT" building-blocks/cross-cluster-pod-deploy --base-version 1
 crux draft-preview "$SMOKE_DRAFT"
 
-python3 examples/cross-cluster-smoke/smoke.py --export-kubeconfig "$SMOKE_KUBECONFIG" \
+python3 building-blocks/cross-cluster-pod-deploy/smoke.py --export-kubeconfig "$SMOKE_KUBECONFIG" \
   --namespace "$SMOKE_NAMESPACE" \
   | crux secret-create "${SMOKE_DRAFT}-kubeconfig" --kind kubeconfig
 ```
