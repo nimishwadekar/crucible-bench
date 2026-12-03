@@ -81,10 +81,11 @@ def main() -> None:
         "nixl_repo": params["nixl_repo"],
         "nixl_ref": nixl_ref,
         "ucx_repo": params["ucx_repo"],
-        "configs": configs,
+        "configs": [c["config"] for c in configs],
+        "config_details": {c["config"]: c for c in configs},
     }
     Path("results/plan.json").write_text(json.dumps(plan, indent=2) + "\n")
-    print(json.dumps({"configs": [c["config"] for c in configs], "base_image": base_image, "nixl_ref": nixl_ref}))
+    print(json.dumps({"configs": plan["configs"], "config_details": plan["config_details"], "base_image": base_image, "nixl_ref": nixl_ref}))
 
 
 if __name__ == "__main__":

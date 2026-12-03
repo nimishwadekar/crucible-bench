@@ -17,8 +17,7 @@ def main() -> None:
 
     rows = []
     failed = 0
-    for config in plan.get("configs", []):
-        key = config["config"]
+    for key in plan.get("configs", []):
         built = build.get(key)
         checked = verify.get(key)
         if not built or not checked:

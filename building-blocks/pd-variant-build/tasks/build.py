@@ -36,7 +36,7 @@ def main() -> None:
     params = inputs["params"]
     item = inputs["item"]
     plan = inputs["plan_configs"]
-    config = next(c for c in plan["configs"] if c["config"] == item)
+    config = plan["config_details"][item]
 
     build_args = {
         "BASE_IMAGE": plan["base_image"],
@@ -49,12 +49,11 @@ def main() -> None:
     }
 
     Path("results").mkdir(exist_ok=True)
-    log = Path("results/buildit.log")
-    with log.open("w") as stderr:
-        built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600",
-                        *sum((["--build-arg", f"{k}={v}"] for k, v in build_args.items()), []))
+    built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600",
+                    *sum((["--build-arg", f"{k}={v}"] for k, v in build_args.items()), []))
     if built.get("status") != "succeeded" or not built.get("build_id"):
         sys.exit(f"Buildit did not confirm a successful build: {built}")
+    Path("results/buildit.log").write_text(str(built.get("log_tail") or "") + "\n")
 
     published = buildit("push", built["build_id"])
     image = published.get("image", "")

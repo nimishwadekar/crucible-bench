@@ -63,7 +63,7 @@ def buildit(*args: str) -> dict:
         reply = json.loads(proc.stdout)
     except ValueError:
         sys.exit(f"buildit {args[0]} returned invalid JSON (exit {proc.returncode}): {proc.stdout[-1500:]}")
-    if proc.returncode or reply.get("status") in ("failed", "cancelled"):
+    if proc.returncode or reply.get("timed_out"):
         sys.exit(f"buildit {args[0]} failed: {str(reply.get('log_tail') or reply)[-4000:]}")
     return reply
 
@@ -78,17 +78,17 @@ def main() -> None:
     if build["status"] != "pass" or not build["output"]:
         sys.exit(f"build_variant[{item}] did not pass; nothing to verify")
     built = build["output"]
-    image = built["image"]
+    build_id = built["build_id"]
     config = built["config"]
     ucx_ref = built["ucx_ref"]
 
     Path("results").mkdir(exist_ok=True)
-    Path("probe.py").write_text(PROBE)
-    try:
-        run = buildit("run", image, "--script", "python3 probe.py", "--timeout", "600")
-    finally:
-        Path("probe.py").unlink(missing_ok=True)
-    output = run.get("output") or run.get("log") or ""
+    # buildit run: a fresh container of the build, command as argv after --.
+    # The probe rides inline (-c); workspace files are not visible in the container.
+    run = buildit("run", build_id, "--timeout", "600", "--", "python3", "-c", PROBE)
+    if run.get("exit") not in (None, 0):
+        sys.exit(f"the probe exited {run.get('exit')}: {str(run.get('log_tail'))[-2000:]}")
+    output = run.get("log_tail") or ""
     lines = [line for line in output.splitlines() if line.strip().startswith("{")]
     if not lines:
         sys.exit(f"the probe printed no JSON; buildit run output: {output[-2000:]}")
@@ -109,7 +109,7 @@ def main() -> None:
     record = {
         "config": config,
         "ucx_ref": ucx_ref,
-        "image": image,
+        "image": built["image"],
         "ucx_info": facts.get("ucx_info"),
         "ucx_version": found or (expected.group(1) if expected else "unknown"),
         "nixl_version": facts.get("nixl_version"),
