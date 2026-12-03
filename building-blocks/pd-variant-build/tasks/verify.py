@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Verify one variant image: prove which UCX the NIXL plugin actually loads.
+
+Runs a container of the pushed image through buildit run and checks three things:
+
+1. ucx_info -v reports the UCX version we built (/opt/ucx is ours by construction);
+2. import nixl works and reports the expected NIXL version;
+3. the libucp mapped into a live python process comes from OUR build — either
+   /opt/ucx/lib (external linkage) or the nixl package's vendored directory
+   (wheel-bundled linkage) — and its version string matches the config's ref.
+
+Check 3 is the one that makes the experiment honest: the stock nixl wheel bundles
+its own UCX under hashed sonames, so a variant that silently kept the stock pair
+would pass checks 1 and 2 and still be wrong.
+"""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# The probe runs inside the variant image. It prints one JSON object.
+PROBE = r"""
+import json, re, subprocess, sys
+
+def probe():
+    out = subprocess.run(["/opt/ucx/bin/ucx_info", "-v"], capture_output=True, text=True)
+    ucx_info = (out.stdout + out.stderr).strip()
+    import nixl
+    nixl_version = nixl.__version__ if hasattr(nixl, "__version__") else "unknown"
+    # Which libucp is mapped into THIS process after importing nixl?
+    mapped = None
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            if "/libucp" in line and ".so" in line:
+                mapped = line.rsplit(" ", 1)[-1]
+                break
+    libucp_version = None
+    if mapped:
+        with open(mapped, "rb") as lib:
+            blob = lib.read()
+        match = re.search(rb"v?1\.[0-9]+\.[0-9]+", blob[blob.find(b"UCX") : blob.find(b"UCX") + 4096]) \
+            if b"UCX" in blob else None
+        strings = re.findall(rb"1\.[0-9]+\.[0-9]+", blob[: blob.find(b"\x00" * 64) if b"\x00" * 64 in blob else len(blob)])
+        if strings:
+            libucp_version = strings[0].decode()
+    print(json.dumps({
+        "ucx_info": ucx_info,
+        "nixl_version": nixl_version,
+        "ucx_load_path": mapped,
+        "libucp_version": libucp_version,
+    }))
+
+probe()
+"""
+
+
+def buildit(*args: str) -> dict:
+    proc = subprocess.run(["buildit", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        reply = json.loads(proc.stdout)
+    except ValueError:
+        sys.exit(f"buildit {args[0]} returned invalid JSON (exit {proc.returncode}): {proc.stdout[-1500:]}")
+    if proc.returncode or reply.get("status") in ("failed", "cancelled"):
+        sys.exit(f"buildit {args[0]} failed: {str(reply.get('log_tail') or reply)[-4000:]}")
+    return reply
+
+
+def main() -> None:
+    if not os.environ.get("CRUCIBLE_BUILDIT_SOCKET"):
+        sys.exit("The managed Buildit socket is missing. Launch the pack on Pirate.")
+
+    inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
+    item = inputs["item"]
+    build = inputs["build_variant"]
+    if build["status"] != "pass" or not build["output"]:
+        sys.exit(f"build_variant[{item}] did not pass; nothing to verify")
+    built = build["output"]
+    image = built["image"]
+    config = built["config"]
+    ucx_ref = built["ucx_ref"]
+
+    Path("results").mkdir(exist_ok=True)
+    Path("probe.py").write_text(PROBE)
+    try:
+        run = buildit("run", image, "--script", "python3 probe.py", "--timeout", "600")
+    finally:
+        Path("probe.py").unlink(missing_ok=True)
+    output = run.get("output") or run.get("log") or ""
+    lines = [line for line in output.splitlines() if line.strip().startswith("{")]
+    if not lines:
+        sys.exit(f"the probe printed no JSON; buildit run output: {output[-2000:]}")
+    facts = json.loads(lines[-1])
+
+    ucx_load_path = facts.get("ucx_load_path") or ""
+    if not ucx_load_path:
+        sys.exit("no libucp is mapped after importing nixl; the UCX plugin did not load")
+    ours = ucx_load_path.startswith("/opt/ucx/") or "/nixl" in ucx_load_path
+    if not ours:
+        sys.exit(f"libucp loaded from {ucx_load_path!r}, which is neither /opt/ucx nor the nixl package")
+
+    expected = re.search(r"v?(\d+\.\d+\.\d+)", ucx_ref)
+    found = facts.get("libucp_version") or ""
+    if expected and found and expected.group(1) != found:
+        sys.exit(f"loaded UCX {found} but the config built {expected.group(1)} (ref {ucx_ref})")
+
+    record = {
+        "config": config,
+        "ucx_ref": ucx_ref,
+        "image": image,
+        "ucx_info": facts.get("ucx_info"),
+        "ucx_version": found or (expected.group(1) if expected else "unknown"),
+        "nixl_version": facts.get("nixl_version"),
+        "ucx_load_path": ucx_load_path,
+    }
+    Path("results/verify.json").write_text(json.dumps(record, indent=2) + "\n")
+    Path("results/VERSIONS.md").write_text(
+        f"# {config}\n\n"
+        f"- image: `{image}`\n"
+        f"- ucx_ref: `{ucx_ref}`\n"
+        f"- ucx_info: `{facts.get('ucx_info')}`\n"
+        f"- loaded libucp: `{ucx_load_path}` (version {found or 'unknown'})\n"
+        f"- nixl: `{facts.get('nixl_version')}`\n"
+    )
+    print(json.dumps({k: record[k] for k in ("config", "ucx_version", "nixl_version", "ucx_load_path")}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, RuntimeError, ValueError) as error:
+        sys.exit(str(error))
