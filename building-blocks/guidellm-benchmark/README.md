@@ -2,6 +2,8 @@
 
 Crucible dispatches the workflow to Pirate. Its Buildit task publishes the GuideLLM image and passes the digest to a CPU Job in the Waldorf namespace where llm-d is serving. The Job requests two CPUs and 4 GiB of memory. The client calls the service's OpenAI-compatible chat endpoint from inside Waldorf.
 
+The image includes the benchmark runner at `/opt/benchmark.py` and each Python module from `tasks/` at `/opt/tasks/`. To build directly with Podman from this pack directory, run `podman build -f image/Containerfile -t localhost/guidellm-benchmark:0.8.1 .`. [Containerfile](image/Containerfile)
+
 ## Wire the benchmark into the parent workflow
 
 Use the same `target_namespace` parameter and `target-kubeconfig` secret binding as the llm-d deployment. Inject the benchmark's `image/` and `tasks/` directories into the parent workspace. Copy the benchmark parameters, `build`, `benchmark_tasks` and `verify` definitions from [workflow.star](workflow.star). Keep their task names because downstream tasks read the artifacts staged under those names.

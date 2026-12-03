@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def buildit(*args):
@@ -23,7 +25,17 @@ def buildit(*args):
 def main():
     if not os.environ.get("CRUCIBLE_BUILDIT_SOCKET"):
         sys.exit("The managed Buildit socket is missing. Launch the pack on Pirate.")
-    built = buildit("build", "-c", "image", "-f", "Containerfile", "--timeout", "2100")
+    # Managed Buildit requires a context below the workspace root.
+    with tempfile.TemporaryDirectory(prefix="guidellm-build-", dir=".") as temp:
+        context = Path(temp)
+        for directory in (Path("image"), Path("tasks")):
+            (context / directory).mkdir()
+            for source in directory.glob("*.py"):
+                shutil.copy2(source, context / source)
+        shutil.copy2("image/Containerfile", context / "image/Containerfile")
+        # Allow the Buildit service to read the staged sources through the shared workspace.
+        context.chmod(0o755)
+        built = buildit("build", "-c", context.name, "-f", "image/Containerfile", "--timeout", "2100")
     if built.get("status") != "succeeded" or not built.get("build_id"):
         sys.exit(f"Buildit did not confirm a successful build: {built}")
     published = buildit("push", built["build_id"])

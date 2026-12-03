@@ -1,4 +1,5 @@
 FROM ghcr.io/vllm-project/guidellm:v0.8.1@sha256:015b22441020e6014b4c06d89882921eb29e9b9a6f2e274b253afef4029aa081
 ENV PATH="/opt/app-root/bin:${PATH}"
-COPY benchmark.py /opt/benchmark.py
+COPY image/*.py /opt/
+COPY tasks/*.py /opt/tasks/
 ENTRYPOINT ["/opt/app-root/bin/python3", "/opt/benchmark.py"]
