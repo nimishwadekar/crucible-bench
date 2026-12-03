@@ -1,12 +1,17 @@
 edition = 2
 
 [workspace]
-inject = ["deploy.py", "probe.py", "releases"]
+inject = ["deploy.py", "preflight.py", "probe.py"]
 
 [agent]
-backend = "command"
-agent_cmd = "true"
-goal = "Deploy and verify llm-d prefill/decode inference on a target Kubernetes cluster."
+backend = "openshell"
+harness = "claude"
+sandbox_image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
+goal = "Select an RDMA resource from the target cluster inventory and deploy llm-d prefill/decode inference."
+
+[agent.sandbox.discovery]
+image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
+secrets = []
 
 [dispatch]
 target = "pirate"
@@ -15,6 +20,16 @@ target = "pirate"
 name = "target-kubeconfig"
 kind = "kubeconfig"
 path = "/var/run/crucible-target/kubeconfig"
+
+[[secret]]
+name = "registry-auth"
+kind = "registry_authfile"
+path = "/var/run/crucible-target/registry-auth.json"
+
+[[secret]]
+name = "hf-token"
+kind = "opaque"
+path = "/var/run/crucible-target/hf-token"
 
 [workflow]
 type = "playbook"

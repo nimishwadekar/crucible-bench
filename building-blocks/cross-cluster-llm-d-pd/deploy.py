@@ -13,18 +13,31 @@ import tarfile
 import tempfile
 import time
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from uuid import uuid4
 
 
 PACK = Path(__file__).resolve().parent
 KUBECONFIG = Path("/var/run/crucible-target/kubeconfig")
+HF_TOKEN = KUBECONFIG.with_name("hf-token")
+REGISTRY_AUTH = KUBECONFIG.with_name("registry-auth.json")
 ROUTER_REPOSITORY = "llm-d/charts/llm-d-router-standalone"
+ROUTER_CHART = "llm-d-router-standalone"
+DEFAULT_LLM_D_VERSION = "v1.0.0"
+DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
+DEFAULT_MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+DEFAULT_ENGINE_IMAGE = "docker.io/vllm/vllm-openai:v0.30.0"
+PROBE_IMAGE = "docker.io/library/python:3.12.12-slim"
+RDMA_EXTENDED_RESOURCE = "extended-resource"
 WORKER_LABEL = "app.kubernetes.io/instance"
 ROLE_LABEL = "llm-d.ai/role"
 ATTEMPT_LABEL = "crucible-attempt"
 SET_RESOURCE = "disaggregatedsets.disaggregatedset.x-k8s.io"
 POOL_RESOURCE = "inferencepools.inference.networking.k8s.io"
+REQUIRED_TARGET_APIS = (
+    (SET_RESOURCE, "v1", "DisaggregatedSet", "LeaderWorkerSet with DisaggregatedSet enabled"),
+    (POOL_RESOURCE, "v1", "InferencePool", "Gateway API Inference Extension CRDs"),
+)
 
 HELM_SHA256 = {
     "amd64": "0165ee4a2db012cc657381001e593e981f42aa5707acdd50658326790c9d0dc3",
@@ -39,7 +52,7 @@ PERMISSIONS = {
     "configmaps": "get create delete",
     "serviceaccounts": "get create delete",
     "services": "get create delete",
-    "deployments.apps": "get create delete",
+    "deployments.apps": "get list watch create delete",
     "replicasets.apps": "get list",
     "roles.rbac.authorization.k8s.io": "get create delete",
     "rolebindings.rbac.authorization.k8s.io": "get create delete",
@@ -66,11 +79,22 @@ def output(args, **kwargs):
     return result.stdout
 
 
+class SameOriginAuthRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        token = req.get_header("Authorization")
+        if redirected and token and urlsplit(req.full_url)[:2] == urlsplit(newurl)[:2]:
+            redirected.add_unredirected_header("Authorization", token)
+        return redirected
+
+
 def fetch(url, *, accept=None, token=None):
     request = Request(url, headers={"Accept": accept} if accept else {})
+    open_response = urlopen
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urlopen(request, timeout=30) as response:
+        open_response = build_opener(SameOriginAuthRedirect()).open
+    with open_response(request, timeout=30) as response:
         return response.read()
 
 
@@ -79,10 +103,25 @@ def verify_content(content, checksum, name):
         raise RuntimeError(f"SHA-256 mismatch for {name}")
 
 
-def runner_tools(directory):
+def runner_arch():
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
     if platform.system() != "Linux" or arch is None:
         raise RuntimeError("Deploy from a Linux amd64 or arm64 Crucible loop pod")
+    return arch
+
+
+def install_kubectl(directory):
+    arch = runner_arch()
+    kubectl = directory / "kubectl"
+    binary = fetch(f"https://dl.k8s.io/release/v1.34.1/bin/linux/{arch}/kubectl")
+    verify_content(binary, KUBECTL_SHA256[arch], "kubectl")
+    kubectl.write_bytes(binary)
+    kubectl.chmod(0o700)
+    return str(kubectl)
+
+
+def runner_tools(directory):
+    arch = runner_arch()
     helm_archive = f"helm-v3.20.1-linux-{arch}.tar.gz"
     archive = fetch(f"https://get.helm.sh/{helm_archive}")
     verify_content(archive, HELM_SHA256[arch], helm_archive)
@@ -91,20 +130,46 @@ def runner_tools(directory):
     helm = directory / "helm"
     with tarfile.open(archive_path) as tar, helm.open("wb") as binary:
         shutil.copyfileobj(tar.extractfile(f"linux-{arch}/helm"), binary)
-    kubectl = directory / "kubectl"
-    binary = fetch(f"https://dl.k8s.io/release/v1.34.1/bin/linux/{arch}/kubectl")
-    verify_content(binary, KUBECTL_SHA256[arch], "kubectl")
-    kubectl.write_bytes(binary)
-    for path in (helm, kubectl):
-        path.chmod(0o700)
-    return str(helm), str(kubectl)
+    helm.chmod(0o700)
+    return str(helm), install_kubectl(directory)
 
 
-def prepare_chart(source, directory, recipe):
-    chart = directory / "chart"
-    shutil.copytree(source, chart)
-    version = recipe["router_chart_version"]
-    checksum = recipe["router_chart_sha256"]
+def kube_command(binary, directory, context, namespace):
+    return [binary, "--context", context, "--cache-dir", str(directory / "kube-cache"),
+            "--request-timeout=12s", "--kubeconfig", str(KUBECONFIG), "--namespace", namespace]
+
+
+def credentials():
+    try:
+        token = HF_TOKEN.read_text().strip()
+        registry = json.loads(REGISTRY_AUTH.read_text())
+    except FileNotFoundError:
+        raise RuntimeError("Bind hf-token and registry-auth to the playbook") from None
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("Invalid hf-token or registry-auth secret encoding") from None
+    if token and token != "disabled" and not re.fullmatch(r"hf_[A-Za-z0-9]+", token):
+        raise ValueError("Bind a Hugging Face token or the public-model placeholder disabled")
+    if not isinstance(registry, dict) or set(registry) != {"auths"} or not isinstance(registry["auths"], dict):
+        raise ValueError('Bind an inline Docker authfile with an auths object or {"auths":{}} for public images')
+    return (None if token in ("", "disabled") else token), registry["auths"]
+
+
+def registry_entries(auths, image):
+    host = image.split("/", 1)[0]
+    docker_hosts = {"docker.io", "index.docker.io", "registry-1.docker.io"}
+    registry_hosts = docker_hosts if host in docker_hosts else {host}
+    return {key: entry for key, entry in auths.items()
+            if urlsplit(key if "://" in key else "//" + key).netloc in registry_hosts}
+
+
+def release_version(params):
+    version = params.get("llm_d_version", DEFAULT_LLM_D_VERSION)
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("llm_d_version must be an upstream release tag such as v1.0.0")
+    return version
+
+
+def pull_router_chart(version):
     scope = urlencode({"service": "ghcr.io", "scope": f"repository:{ROUTER_REPOSITORY}:pull"}, safe=":/")
     try:
         token = json.loads(fetch(f"https://ghcr.io/token?{scope}"))["token"]
@@ -113,18 +178,215 @@ def prepare_chart(source, directory, recipe):
             f"{registry}/manifests/{version}", token=token,
             accept="application/vnd.oci.image.manifest.v1+json",
         ))
-        digest = f"sha256:{checksum}"
-        if not any(layer["digest"] == digest and
-                   layer["mediaType"] == "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
-                   for layer in manifest["layers"]):
-            raise RuntimeError(f"Upstream router chart {version} does not match the pinned chart digest")
+        digest, = [layer["digest"] for layer in manifest["layers"]
+                   if layer["mediaType"] == "application/vnd.cncf.helm.chart.content.v1.tar+gzip"]
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("Invalid chart layer digest in the upstream OCI manifest")
         archive = fetch(f"{registry}/blobs/{digest}", token=token)
-    except OSError as error:
+    except (KeyError, OSError, ValueError) as error:
         raise RuntimeError(f"Cannot pull upstream router chart {version} from GHCR: {error}") from None
-    verify_content(archive, checksum, "router chart")
+    verify_content(archive, digest.removeprefix("sha256:"), "router chart")
+    return archive, digest
+
+
+def load_upstream_guide(version, directory, helm_binary):
+    guide = "guides/pd-disaggregation"
+    base = f"{guide}/modelserver/gpu/vllm/base"
+    paths = {
+        "workers": f"{base}/disaggregatedset.yaml",
+        "account": f"{base}/serviceaccount.yaml",
+        "router_base": "guides/recipes/router/base.values.yaml",
+        "router_pd": f"{guide}/router/pd-disaggregation.values.yaml",
+        "sidecar": "guides/recipes/modelserver/components/images/routing-sidecar/release/kustomization.yaml",
+        "env": "guides/env.sh",
+    }
+    downloaded = {}
+    hashes = {}
+    for name, path in paths.items():
+        url = f"https://raw.githubusercontent.com/llm-d/llm-d/{version}/{path}"
+        try:
+            content = fetch(url)
+        except OSError as error:
+            raise RuntimeError(f"Cannot read llm-d {version} guide file {path}: {error}") from None
+        downloaded[name] = content
+        hashes[path] = hashlib.sha256(content).hexdigest()
+
+    match = re.search(rb"^export ROUTER_CHART_VERSION=(v?[0-9]+\.[0-9]+\.[0-9]+)\s*$", downloaded.pop("env"), re.MULTILINE)
+    if not match:
+        raise ValueError(f"llm-d {version} does not declare a supported router chart version in guides/env.sh")
+
+    # Helm already ships in the runner and can decode the upstream YAML without another dependency.
+    reader = directory / "guide-reader"
+    (reader / "templates").mkdir(parents=True)
+    (reader / "Chart.yaml").write_text('{"apiVersion":"v2","name":"guide-reader","version":"0.1.0"}')
+    for name, content in downloaded.items():
+        (reader / f"{name}.yaml").write_bytes(content)
+    (reader / "templates" / "read.yaml").write_text(
+        '{{- $files := .Files -}}{{- $docs := dict -}}'
+        '{{- range $path, $_ := .Files.Glob "*.yaml" -}}'
+        '{{- if ne $path "Chart.yaml" -}}'
+        '{{- $_ := set $docs (trimSuffix ".yaml" $path) ($files.Get $path | fromYaml) -}}'
+        '{{- end -}}{{- end -}}{{ $docs | toJson }}\n'
+    )
+    # Root values.yaml is reserved by Helm. The guide reader uses named source files instead.
+    rendered = output([helm_binary, "template", "guide", str(reader)], timeout=30)
+    documents = json.loads(rendered.splitlines()[-1])
+    if set(documents) != set(downloaded) or any(not doc or "Error" in doc for doc in documents.values()):
+        raise ValueError(f"Cannot parse the llm-d {version} guide YAML")
+    return documents, match[1].decode(), hashes
+
+
+def patch_workers(workers, account, sidecar_image, release, config):
+    if (workers.get("kind") != "DisaggregatedSet"
+            or workers.get("apiVersion") != "disaggregatedset.x-k8s.io/v1"
+            or account.get("kind") != "ServiceAccount"):
+        raise ValueError("Upstream guide must provide a v1 DisaggregatedSet and its ServiceAccount")
+    name = f"{release}-workers"
+    for resource in (workers, account):
+        resource["metadata"]["name"] = name
+        resource["metadata"].setdefault("labels", {})[WORKER_LABEL] = release
+    workers["metadata"]["labels"].pop("llm-d.ai/model", None)
+    if queue := config.get("kueueQueue"):
+        workers["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] = queue
+    spec = workers["spec"]
+    roles = {role["name"]: role["spec"] for role in spec["roles"]}
+    if set(roles) != set(config["roles"]) or spec.get("slices") != 1:
+        raise ValueError("Upstream guide must define one slice with prefill and decode roles")
+    worker_ports = {}
+    for role, settings in config["roles"].items():
+        role_spec = roles[role]
+        role_spec["replicas"] = settings["replicas"]
+        # A rollout must also fit on two-GPU verification clusters.
+        role_spec["rolloutStrategy"]["rollingUpdateConfiguration"].update(maxSurge=0, maxUnavailable=1)
+        template = role_spec["leaderWorkerTemplate"]
+        if template["size"] != 1:
+            raise ValueError("Upstream guide must use single-node model workers")
+        pod = template["workerTemplate"]
+        labels = pod["metadata"]["labels"]
+        labels[WORKER_LABEL] = release
+        labels[ROLE_LABEL] = role
+        labels.pop("llm-d.ai/model", None)
+        pod = pod["spec"]
+        pod["serviceAccountName"] = name
+        pod.setdefault("securityContext", {}).update(
+            runAsNonRoot=True, runAsUser=1000, fsGroup=1000, seccompProfile={"type": "RuntimeDefault"},
+        )
+        if config["nodeSelector"]:
+            pod.setdefault("nodeSelector", {}).update(config["nodeSelector"])
+        if config["pullSecret"]:
+            pod.setdefault("imagePullSecrets", []).append({"name": config["pullSecret"]})
+        if config["separateNodes"]:
+            opposite = "decode" if role == "prefill" else "prefill"
+            rule = {"topologyKey": "kubernetes.io/hostname", "labelSelector": {
+                "matchLabels": {WORKER_LABEL: release, ROLE_LABEL: opposite},
+            }}
+            anti = pod.setdefault("affinity", {}).setdefault("podAntiAffinity", {})
+            anti.setdefault("requiredDuringSchedulingIgnoredDuringExecution", []).append(rule)
+        server, = [item for item in pod["containers"] if item["name"] == "modelserver"]
+        worker_ports[role], = [item["containerPort"] for item in server["ports"] if item["name"] == "modelserver"]
+        patch_modelserver(server, settings["tp"], config)
+        pod.setdefault("volumes", []).append({"name": "workspace", "emptyDir": {}})
+        if role == "decode":
+            sidecar, = [item for item in pod["initContainers"] if item["name"] == "routing-proxy"]
+            sidecar["image"] = sidecar_image
+            sidecar_port, = [item["containerPort"] for item in sidecar["ports"] if item["name"] == "sidecar"]
+            sidecar.setdefault("readinessProbe", {"tcpSocket": {"port": "sidecar"}})
+            sidecar.setdefault("securityContext", {}).update(
+                allowPrivilegeEscalation=False, capabilities={"drop": ["ALL"]},
+            )
+    if worker_ports["prefill"] != sidecar_port:
+        raise ValueError("The prefill server and decode routing sidecar must expose the same router port")
+    return worker_ports
+
+
+def patch_modelserver(server, tp, config):
+    server["image"] = config["engineImage"]
+    upstream_model, *args = server["args"]
+    if upstream_model.startswith("-") or "--kv-transfer-config" not in args:
+        raise ValueError("Upstream guide must pass the model and NIXL config as vLLM arguments")
+    replaced = ("--tensor-parallel-size=", "--revision=", "--served-model-name=", "--max-model-len=")
+    if config["model"] != upstream_model:
+        replaced += ("--tool-call-parser=", "--reasoning-parser=", "--enable-auto-tool-choice")
+    args = [arg for arg in args if not arg.startswith(replaced) and arg != "--enforce-eager"]
+    kv_index = args.index("--kv-transfer-config") + 1
+    kv = json.loads(args[kv_index])
+    if kv["kv_connector"] != "NixlConnector":
+        raise ValueError("Upstream guide must use vLLM NixlConnector")
+    kv["kv_load_failure_policy"] = "fail"
+    args[kv_index] = json.dumps(kv, separators=(",", ":"))
+    server["args"] = [config["model"], *args, f"--tensor-parallel-size={tp}",
+                      f"--revision={config['modelRevision']}", f"--served-model-name={config['servedModelName']}",
+                      "--max-model-len=4096", "--enforce-eager"]
+    env = {entry["name"]: entry for entry in server.get("env", []) if entry["name"] != "HF_TOKEN"}
+    nixl_port, = [item["containerPort"] for item in server["ports"] if item["name"] == "nixl"]
+    values = {"HOME": "/workspace", "HF_HOME": "/workspace/huggingface",
+              "VLLM_NIXL_SIDE_CHANNEL_PORT": str(nixl_port), "VLLM_HTTP_TIMEOUT_KEEP_ALIVE": "120",
+              **config["workerEnv"]}
+    env.update({key: {"name": key, "value": value} for key, value in values.items()})
+    if config["hfSecret"]:
+        env["HF_TOKEN"] = {"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {
+            "name": config["hfSecret"], "key": "HF_TOKEN",
+        }}}
+    server["env"] = list(env.values())
+    resources = server["resources"]
+    resources["requests"].update({"cpu": "2", "memory": "8Gi", "nvidia.com/gpu": str(tp)})
+    resources["limits"].update({"memory": "12Gi", "nvidia.com/gpu": str(tp)})
+    resources["limits"].pop("cpu", None)
+    security = server.setdefault("securityContext", {})
+    security["allowPrivilegeEscalation"] = False
+    security["capabilities"] = {"drop": ["ALL"]}
+    if resource := config["rdmaResource"]:
+        kind = config.get("rdmaResourceType", RDMA_EXTENDED_RESOURCE)
+        quantity = config.get("rdmaResourceQuantity", 1)
+        if kind != RDMA_EXTENDED_RESOURCE or type(quantity) is not int or quantity < 1:
+            raise ValueError("RDMA requires a Kubernetes extended resource with a positive integer quantity")
+        resources["requests"][resource] = resources["limits"][resource] = str(quantity)
+        security["capabilities"]["add"] = ["IPC_LOCK"]
+    server.setdefault("volumeMounts", []).append({"name": "workspace", "mountPath": "/workspace"})
+
+
+def prepare_chart(directory, helm_binary, version, release, config):
+    documents, router_version, hashes = load_upstream_guide(version, directory, helm_binary)
+    image, = documents["sidecar"]["images"]
+    if image["name"] != "REPLACE_ROUTING_SIDECAR_IMAGE":
+        raise ValueError("Upstream guide does not identify the release's routing sidecar image")
+    sidecar = f"{image['newName']}:{image['newTag']}"
+    workers, account = documents["workers"], documents["account"]
+    worker_ports = patch_workers(workers, account, sidecar, release, config)
+    archive, digest = pull_router_chart(router_version)
+    semver = router_version.removeprefix("v")
+    chart = directory / "chart"
+    (chart / "templates").mkdir(parents=True)
     (chart / "charts").mkdir()
-    (chart / "charts" / f"llm-d-router-standalone-{version}.tgz").write_bytes(archive)
-    return chart
+    (chart / "charts" / f"{ROUTER_CHART}-{semver}.tgz").write_bytes(archive)
+    (chart / "Chart.yaml").write_text(json.dumps({
+        "apiVersion": "v2", "name": "crucible-llm-d-pd", "version": "0.1.0", "appVersion": version,
+        "dependencies": [{"name": ROUTER_CHART, "version": semver, "repository": "oci://ghcr.io/llm-d/charts"}],
+    }))
+    (chart / "workers.json").write_text(json.dumps([account, workers]))
+    (chart / "templates" / "workers.yaml").write_text(
+        '{{- range (.Files.Get "workers.json" | fromJsonArray) }}\n---\n{{ toJson . }}\n{{- end }}\n'
+    )
+    overrides = {
+        "modelServers": {"matchLabels": {WORKER_LABEL: release}, "type": "vllm",
+                         "targetPorts": [{"number": worker_ports["prefill"]}]},
+        "inferencePool": {"create": True, "failureMode": "FailClose"},
+        "monitoring": {"prometheus": {"enabled": False, "auth": {"enabled": False}}},
+        "epp": {"image": {"tag": router_version},
+                "resources": {"requests": {"cpu": "1", "memory": "1Gi"}, "limits": {"memory": "2Gi"}}},
+        "proxy": {"mode": "sidecar", "failOpen": False,
+                  "presets": {"envoy": {"configMap": {"name": f"{release}-envoy"}}},
+                  "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"memory": "1Gi"}}},
+    }
+    values = []
+    for name, layer in (("router-base", documents["router_base"]), ("router-pd", documents["router_pd"]),
+                        ("pack-overrides", {"router": overrides})):
+        path = directory / f"{name}.json"
+        path.write_text(json.dumps({ROUTER_CHART: layer}))
+        values.extend(["--values", str(path)])
+    provenance = {"tag": version, "guideFiles": hashes, "routerChartVersion": router_version,
+                  "routerChartDigest": digest, "routingSidecarImage": sidecar}
+    return chart, values, worker_ports, provenance
 
 
 def target_context(namespace):
@@ -150,18 +412,36 @@ def target_context(namespace):
     return name, server.hostname
 
 
-def preflight(kube, helm, install_args, release):
-    for api, resource in (
-        ("disaggregatedset.x-k8s.io", "disaggregatedsets"),
-        ("inference.networking.k8s.io", "inferencepools"),
-    ):
-        result = run(kube + ["get", "--raw", f"/apis/{api}/v1"])
-        if result.returncode and "Unauthorized" in result.stderr:
-            raise RuntimeError("The target API rejected the mounted kubeconfig. Refresh the bound target credential and retry")
-        if result.returncode or not any(item["name"] == resource and item["namespaced"]
-                                       for item in json.loads(result.stdout)["resources"]):
-            raise RuntimeError(f"Target API must expose namespaced {resource}.{api}/v1. {result.stderr.strip()}")
+def check_target_apis(kube):
+    available = []
+    missing = []
+    for resource, version, kind, dependency in REQUIRED_TARGET_APIS:
+        name, group = resource.split(".", 1)
+        group_version = f"{group}/{version}"
+        api = f"{group_version} {kind}"
+        result = run(kube + ["get", "--raw", f"/apis/{group_version}"])
+        if result.returncode:
+            detail = result.stderr.strip() or result.stdout.strip()
+            if "unauthorized" in detail.lower():
+                raise RuntimeError("The target API rejected the mounted kubeconfig. Refresh the bound target credential and retry")
+            if "notfound" not in detail.lower():
+                raise RuntimeError(f"Could not discover the required target API {api}. {detail}")
+        else:
+            discovery = json.loads(result.stdout)
+            if discovery.get("groupVersion") == group_version and any(
+                item["name"] == name and item.get("kind") == kind and item.get("namespaced") is True
+                for item in discovery.get("resources", [])
+            ):
+                available.append(api)
+                continue
+        missing.append(f"{api} (requires {dependency})")
+    if missing:
+        raise RuntimeError("Missing required namespaced APIs on the target cluster. " + ". ".join(missing) + ".")
+    progress(f"Target API check passed for {', '.join(available)}")
+    return available
 
+
+def preflight(kube, helm, install_args, release):
     existing = output(kube + ["get", "secrets", "-l", f"owner=helm,name={release}", "-o", "name"])
     if existing.strip():
         raise RuntimeError(f"Helm release {release} already exists in the target namespace")
@@ -177,25 +457,63 @@ def preflight(kube, helm, install_args, release):
     output(helm + install_args + ["--dry-run=server", "--hide-secret"], timeout=60)
 
 
-def workers_ready(kube, selector, timeout):
+def readiness_resource(kube, args):
+    try:
+        return json.loads(output(kube + ["get", *args, "-o", "json"]))
+    except subprocess.TimeoutExpired:
+        return None
+    except RuntimeError as error:
+        transient = (
+            "i/o timeout", "context deadline exceeded", "tls handshake timeout", "connection reset",
+            "connection refused", "unexpected eof", "serviceunavailable", "service unavailable",
+            "too many requests", "server timeout", "gateway timeout",
+        )
+        if any(reason in str(error).lower() for reason in transient):
+            return None
+        raise
+
+
+def workers_ready(kube, selector, requested, timeout, *, router=None):
     deadline = time.monotonic() + timeout
+    report_at = time.monotonic()
+    summary = "waiting for target status"
     while time.monotonic() < deadline:
-        pods = json.loads(output(kube + ["get", "pods", "-l", selector, "-o", "json"]))["items"]
+        pod_list = readiness_resource(kube, ["pods", "-l", selector])
+        router_deployment = readiness_resource(kube, ["deployment", router]) if router else None
+        router_ready = not router
+        details = []
+        if router_deployment:
+            status = router_deployment.get("status", {})
+            desired = router_deployment["spec"].get("replicas", 1)
+            available = status.get("availableReplicas", 0)
+            router_ready = (desired > 0 and available >= desired
+                            and status.get("observedGeneration", 0) >= router_deployment["metadata"]["generation"])
+            details.append(f"router {available}/{desired} available")
         roles = {}
-        for role in ("prefill", "decode"):
-            candidates = [pod for pod in pods if pod["metadata"]["labels"].get(ROLE_LABEL) == role
-                          and not pod["metadata"].get("deletionTimestamp")]
-            if len(candidates) == 1:
-                pod = candidates[0]
-                if pod["status"].get("podIP") and any(
+        if pod_list:
+            pods = [pod for pod in pod_list["items"] if not pod["metadata"].get("deletionTimestamp")]
+            for role, settings in requested.items():
+                candidates = [pod for pod in pods if pod["metadata"].get("labels", {}).get(ROLE_LABEL) == role]
+                ready = [pod for pod in candidates if pod["status"].get("podIP") and any(
                     condition["type"] == "Ready" and condition["status"] == "True"
                     for condition in pod["status"].get("conditions", [])
-                ):
-                    roles[role] = pod
-        if len(roles) == 2:
+                )]
+                count = settings["replicas"]
+                gated = sum(bool(pod["spec"].get("schedulingGates")) for pod in candidates)
+                details.append(f"{role} {len(ready)}/{count} ready ({len(candidates)} created, {gated} gated)")
+                if len(ready) == len(candidates) == count:
+                    roles[role] = ready
+        if len(roles) == len(requested) and router_ready:
             return roles
-        time.sleep(5)
-    raise RuntimeError("Timed out waiting for one Ready prefill pod and one Ready decode pod")
+        if pod_list is None or (router and router_deployment is None):
+            details.append("target API temporarily unavailable")
+        summary = ", ".join(details)
+        now = time.monotonic()
+        if router and now >= report_at:
+            progress(f"Waiting for deployment readiness ({summary})")
+            report_at = now + 60
+        time.sleep(max(0, min(5, deadline - now)))
+    raise RuntimeError(f"Deployment readiness wait expired after {timeout // 60}m {timeout % 60}s ({summary})")
 
 
 def pod_address(pod, port):
@@ -207,6 +525,53 @@ def worker_identity(pod):
     status = pod["status"]
     containers = status.get("containerStatuses", []) + status.get("initContainerStatuses", [])
     return pod["metadata"]["uid"], {item["name"]: item["restartCount"] for item in containers}
+
+
+def worker_identities(workers):
+    return {pod["metadata"]["name"]: worker_identity(pod) for pods in workers.values() for pod in pods}
+
+
+def create_worker_credentials(kube, release, attempt, config):
+    token, auths = credentials()
+    secrets = []
+    if config["hfSecret"]:
+        if not token:
+            raise RuntimeError("The hf-token binding changed after the config check")
+        secrets.append((config["hfSecret"], "Opaque", {"HF_TOKEN": token}))
+    if config["managedPullSecret"]:
+        entries = registry_entries(auths, config["engineImage"])
+        if not entries:
+            raise RuntimeError("The registry-auth binding changed after the config check")
+        data = {".dockerconfigjson": json.dumps({"auths": entries})}
+        secrets.append((config["pullSecret"], "kubernetes.io/dockerconfigjson", data))
+    if not secrets:
+        return
+    owner = json.loads(output(kube + ["get", SET_RESOURCE, f"{release}-workers", "-o", "json"]))
+    for name, kind, data in secrets:
+        body = {
+            "apiVersion": "v1", "kind": "Secret", "type": kind, "stringData": data,
+            "metadata": {"name": name, "labels": {ATTEMPT_LABEL: attempt}, "ownerReferences": [{
+                "apiVersion": owner["apiVersion"], "kind": owner["kind"],
+                "name": owner["metadata"]["name"], "uid": owner["metadata"]["uid"],
+            }]},
+        }
+        # Admission errors may include the request body. Keep secret bytes out of task logs.
+        if run(kube + ["create", "-f", "-", "-o", "name"], data=json.dumps(body)).returncode:
+            raise RuntimeError(f"Could not create worker credential Secret {name}")
+
+
+def observed_rma_lane(kube, mode, decode_workers):
+    expected = r"tcp" if mode == "tcp" else r"(?:rc|dc)(?:_mlx5|_verbs)?"
+    pattern = re.compile(rf"\b{expected}/[^,\s)]+")
+    for name in decode_workers:
+        logs = output(kube + ["logs", name, "-c", "modelserver", "--tail=500"])
+        # The NIXL control socket can use TCP independently of the KV payload.
+        for line in reversed(logs.splitlines()):
+            if "UCX" in line and ("ep_cfg[" in line or " cfg#" in line):
+                for lanes in re.findall(r"\brma(?:_bw|_am)?\(([^)]*)\)", line):
+                    if match := pattern.search(lanes):
+                        return {"decoder": name, "ucx_lane": match.group()}
+    return None
 
 
 def probe_job(name, selector_labels, image, variables):
@@ -278,43 +643,50 @@ def rollback(kube, helm, release, marker, selector):
         progress(f"Removed failed Helm release {release}")
 
 
-def deploy(directory, source, recipe, namespace, release):
+def deploy(directory, version, namespace, release, config, ready_timeout):
     context, host = target_context(namespace)
+    config["targetCluster"] = config.get("targetCluster") or host
+    # Reused deployment-config artifacts may predate the input rename.
+    config.setdefault("separateNodes", config.get("separateHosts", True))
     helm_binary, kubectl_binary = runner_tools(directory)
     target_flags = ["--kubeconfig", str(KUBECONFIG), "--namespace", namespace]
-    kube = [kubectl_binary, "--context", context, "--cache-dir", str(directory / "kube-cache"),
-            "--request-timeout=12s", *target_flags]
+    kube = kube_command(kubectl_binary, directory, context, namespace)
     helm = [helm_binary, "--kube-context", context, *target_flags]
-    chart = prepare_chart(source, directory, recipe)
+    progress(f"Fetching llm-d {version} deployment files and router chart")
+    chart, values, worker_ports, provenance = prepare_chart(directory, helm_binary, version, release, config)
     selector = f"{WORKER_LABEL}={release}"
     attempt = uuid4().hex[:12]
     marker = f"{ATTEMPT_LABEL}={attempt}"
-    overrides = directory / "router-overrides.json"
-    router = {
-        "modelServers": {"matchLabels": {WORKER_LABEL: release}},
-        "proxy": {"presets": {"envoy": {"configMap": {"name": f"{release}-envoy"}}}},
-    }
-    overrides.write_text(json.dumps({"llm-d-router-standalone": {"router": router}}))
-    install = ["install", release, str(chart), "--values", str(overrides), "--skip-crds", "--labels", marker]
+    install = ["install", release, str(chart), *values, "--skip-crds", "--labels", marker]
     progress(f"Checking {host} namespace {namespace} for Helm release {release}")
     preflight(kube, helm, install, release)
+    if config["pullSecret"] and not config["managedPullSecret"]:
+        kind = output(kube + ["get", "secret", config["pullSecret"], "-o", "jsonpath={.type}"])
+        if kind not in ("kubernetes.io/dockerconfigjson", "kubernetes.io/dockercfg"):
+            raise ValueError("The saved deployment config refers to an invalid registry Secret in the target namespace")
 
     job = None
     probe_log = Path("probe.log")
     try:
         progress(f"Installing Helm release {release}")
-        output(helm + install + ["--wait", "--timeout", "5m"], timeout=315)
-        values = json.loads(output(helm + ["get", "values", release, "--all", "-o", "json"]))
-        model = values["model"]
+        output(helm + install + ["--timeout", "5m"], timeout=315)
+        create_worker_credentials(kube, release, attempt, config)
+        model = config["servedModelName"]
         service = f"{release}-epp"
-        progress("Waiting for both model workers to load")
-        workers = workers_ready(kube, selector, 18 * 60)
+        workers = workers_ready(kube, selector, config["roles"], ready_timeout, router=service)
+        if config["separateNodes"] and (
+            {pod["spec"]["nodeName"] for pod in workers["prefill"]}
+            & {pod["spec"]["nodeName"] for pod in workers["decode"]}
+        ):
+            raise RuntimeError("Prefill and decode workers scheduled on the same node")
         job = f"{release}-probe-{attempt}"
-        body = probe_job(job, {WORKER_LABEL: release, ATTEMPT_LABEL: attempt}, recipe["probe_image"], {
+        body = probe_job(job, {ATTEMPT_LABEL: attempt}, PROBE_IMAGE, {
             "MODEL": model,
             "ROUTER_ADDRESS": f"{service}:80",
-            "PREFILL_ADDRESS": pod_address(workers["prefill"], 8000),
-            "DECODE_ADDRESS": pod_address(workers["decode"], 8200),
+            "PREFILL_WORKERS": json.dumps({pod["metadata"]["name"]: pod_address(pod, worker_ports["prefill"])
+                                           for pod in workers["prefill"]}),
+            "DECODE_WORKERS": json.dumps({pod["metadata"]["name"]: pod_address(pod, worker_ports["decode"])
+                                          for pod in workers["decode"]}),
         })
         progress(f"Verifying prefill, decode, and remote KV transfer with Job {job}")
         output(kube + ["create", "-f", "-"], data=json.dumps(body))
@@ -322,9 +694,26 @@ def deploy(directory, source, recipe, namespace, release):
         probe_log.write_text(output(kube + ["logs", f"job/{job}", "--tail=80"]))
         if not succeeded:
             raise RuntimeError(f"P/D verification Job {job} failed. {probe_log.read_text().strip()}")
-        current = workers_ready(kube, selector, 10)
-        if any(worker_identity(workers[role]) != worker_identity(current[role]) for role in workers):
+        current = workers_ready(kube, selector, config["roles"], 10)
+        if worker_identities(workers) != worker_identities(current):
             raise RuntimeError("A model worker restarted during P/D verification")
+        verification = json.loads(probe_log.read_text().splitlines()[-1])
+        # UCX_TLS permits only the requested network plus device-memory copy transports.
+        # Remote KV tokens on a live decoder establish that the configured path works.
+        evidence = {"ucx_tls": config["workerEnv"]["UCX_TLS"], **verification}
+        try:
+            lane = observed_rma_lane(kube, config["transport"], verification["decode_workers_with_remote_kv"])
+            if lane:
+                evidence["observed_rma_lane"] = lane
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+            progress(f"Optional UCX lane logs could not be read: {error}")
+        Path("deployment.json").write_text(json.dumps({
+            **config, "llmDSource": provenance, "transportEvidence": evidence,
+            "workers": {role: [{
+                "pod": pod["metadata"]["name"], "node": pod["spec"]["nodeName"],
+                "imageID": next(item["imageID"] for item in pod["status"]["containerStatuses"] if item["name"] == "modelserver"),
+            } for pod in pods] for role, pods in workers.items()},
+        }, indent=2) + "\n")
         output(kube + ["delete", "job", job, "--ignore-not-found", "--cascade=foreground", "--timeout=45s"], timeout=55)
     except (Exception, KeyboardInterrupt):
         if job and probe_log.stat().st_size == 0:
@@ -350,21 +739,21 @@ def deploy(directory, source, recipe, namespace, release):
 
 def main():
     params = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())["params"]
-    version = params.get("llm_d_version", "v1.0.0")
-    source = PACK / "releases" / version
-    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version) or not (source / "recipe.json").is_file():
-        raise ValueError("Unsupported llm_d_version. Use a version listed in the playbook launch form")
+    version = release_version(params)
     namespace = params["target_namespace"]
     release = params["release_name"]
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", namespace):
         raise ValueError("Invalid target_namespace")
     if not re.fullmatch(r"[a-z]([a-z0-9-]{0,38}[a-z0-9])?", release):
         raise ValueError("Invalid release_name")
-    recipe = json.loads((source / "recipe.json").read_text())
+    config = json.loads(Path("inputs/check_deployment_config/deployment-config.json").read_text())
+    ready_minutes = params.get("ready_timeout_minutes", 30)
+    if type(ready_minutes) is not int or not 1 <= ready_minutes <= 300:
+        raise ValueError("ready_timeout_minutes must be an integer from 1 to 300")
     Path("probe.log").write_text("")
     Path("diagnostics.log").write_text("")
     with tempfile.TemporaryDirectory(prefix="crucible-llm-d-") as temporary:
-        result = deploy(Path(temporary), source, recipe, namespace, release)
+        result = deploy(Path(temporary), version, namespace, release, config, ready_minutes * 60)
     result["llm_d_version"] = version
     print(json.dumps(result), flush=True)
 
@@ -378,5 +767,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit("Deployment interrupted")
-    except (KeyError, OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+    except (IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))

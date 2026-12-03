@@ -25,33 +25,35 @@ def complete(router, model):
         "The prefill worker computes a context and the decode worker generates tokens. " * 72
     ) + "In one sentence, explain the role of the decode worker."
     request = Request(
-        f"http://{router}/v1/completions",
-        data=json.dumps({"model": model, "prompt": prompt, "max_tokens": 24}).encode(),
+        f"http://{router}/v1/chat/completions",
+        data=json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 24}).encode(),
         headers={"Content-Type": "application/json", "x-request-id": uuid4().hex},
     )
     with urlopen(request, timeout=60) as response:
         result = json.load(response)
     tokens = result["usage"]["completion_tokens"]
-    if result["model"] != model or tokens <= 0 or not result["choices"][0]["text"].strip():
-        raise RuntimeError("Router response did not contain a completion for the requested model")
+    if result["model"] != model or tokens <= 0 or not result["choices"]:
+        raise RuntimeError("Router response did not contain a chat completion for the requested model")
     return tokens
 
 
 def main():
     model = os.environ["MODEL"]
-    prefill = os.environ["PREFILL_ADDRESS"]
-    decode = os.environ["DECODE_ADDRESS"]
-    prefill_before = counter(prefill, PREFILL_REQUESTS)
-    decode_before = counter(decode, DECODE_REMOTE_TOKENS)
+    prefill = json.loads(os.environ["PREFILL_WORKERS"])
+    decode = json.loads(os.environ["DECODE_WORKERS"])
+    prefill_before = {name: counter(address, PREFILL_REQUESTS) for name, address in prefill.items()}
+    decode_before = {name: counter(address, DECODE_REMOTE_TOKENS) for name, address in decode.items()}
     print(json.dumps({"prefill_before": prefill_before, "decode_remote_tokens_before": decode_before}), flush=True)
     tokens = complete(os.environ["ROUTER_ADDRESS"], model)
 
     deadline = time.monotonic() + 30
     while True:
-        prefill_delta = counter(prefill, PREFILL_REQUESTS) - prefill_before
-        decode_delta = counter(decode, DECODE_REMOTE_TOKENS) - decode_before
-        if not all(map(math.isfinite, (prefill_delta, decode_delta))):
-            raise RuntimeError("Prefill or decode returned an invalid metric value")
+        prefill_deltas = {name: counter(address, PREFILL_REQUESTS) - prefill_before[name] for name, address in prefill.items()}
+        decode_deltas = {name: counter(address, DECODE_REMOTE_TOKENS) - decode_before[name] for name, address in decode.items()}
+        if not all(math.isfinite(delta) and delta >= 0 for delta in (*prefill_deltas.values(), *decode_deltas.values())):
+            raise RuntimeError("Prefill or decode returned an invalid or reset metric value")
+        prefill_delta = sum(prefill_deltas.values())
+        decode_delta = sum(decode_deltas.values())
         if prefill_delta > 0 and decode_delta > 0:
             break
         if time.monotonic() >= deadline:
@@ -63,6 +65,7 @@ def main():
         "completion_tokens": tokens,
         "prefill_requests_delta": prefill_delta,
         "decode_remote_kv_tokens_delta": decode_delta,
+        "decode_workers_with_remote_kv": [name for name, delta in decode_deltas.items() if delta > 0],
     }), flush=True)
 
 
