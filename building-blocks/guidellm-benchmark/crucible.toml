@@ -9,9 +9,13 @@ inject = ["image", "tasks"]
 [agent]
 backend = "command"
 agent_cmd = "true"
-goal = "Benchmark an existing vLLM endpoint and record the GuideLLM reports."
+goal = "Benchmark a vLLM endpoint on Waldorf and return the GuideLLM reports."
+
+[[secret]]
+name = "target-kubeconfig"
+kind = "kubeconfig"
+path = "/var/run/crucible-target/kubeconfig"
 
 [workflow]
 type = "playbook"
 file = "workflow.star"
-servers = ["kueue"]

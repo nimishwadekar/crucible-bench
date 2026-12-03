@@ -1,5 +1,7 @@
 params = {
     "endpoint": {"type": "string", "required": True, "doc": "HTTP(S) base URL of the deployed vLLM server"},
+    "target_namespace": {"type": "string", "default": "", "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)?$", "doc": "Existing namespace matching target-kubeconfig, required for Waldorf. Leave empty for the Pirate-only Kueue manifest."},
+    "image_pull_secret": {"type": "string", "default": "", "doc": "Existing image pull Secret in target_namespace, if needed for the Buildit image"},
     "csv_output": {"type": "string", "default": "benchmarks.csv", "pattern": r"^.+\.csv$", "doc": "Relative output path for the CSV report"},
     "html_output": {"type": "string", "default": "benchmarks.html", "pattern": r"^.+\.html$", "doc": "Relative output path for the HTML report"},
     "isl": {"type": "int", "min": 1, "default": 256, "doc": "Input sequence length (ISL), the target number of tokens in each synthetic prompt"},

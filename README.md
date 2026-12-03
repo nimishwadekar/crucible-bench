@@ -24,6 +24,7 @@ The repository contains individual Crucible packs. The integrated comparison wor
 | --- | --- |
 | [Cross-cluster pod deploy](building-blocks/cross-cluster-pod-deploy/README.md) | Runs a CPU-only pod on a target cluster, checks its logs, and verifies cleanup. |
 | [Cross-cluster llm-d P/D](building-blocks/cross-cluster-llm-d-pd/README.md) | Verified from `pirate` to Waldorf with one GPU per role. Its inference probe confirms that the decoder loads KV cache from prefill. The pack includes a local Waldorf kubeconfig refresh script. |
+| [GuideLLM benchmark](building-blocks/guidellm-benchmark/README.md) | Builds on Pirate, runs a CPU benchmark against the serving endpoint on Waldorf and returns verified CSV and HTML reports. |
 | [UCX build](building-blocks/ucx-build/README.md) | Defines a sequential UCX, NIXL, and vLLM build from a CUDA base. The UCX image built and pushed successfully. The NIXL step failed when Buildah lacked authorization to pull that image. |
 | [Hello](building-blocks/hello/workflow.star) | A small example showing how one Crucible task passes an artifact to another. |
 

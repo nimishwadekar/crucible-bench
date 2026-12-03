@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run the published GuideLLM client on Pirate and fetch its reports."""
+"""Run the published GuideLLM client on the selected cluster and fetch its reports."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,32 @@ import sys
 import tempfile
 import uuid
 
-from crucible_kueue import Client, KueueError
 from report_files import report_paths
+from waldorf import KUBECONFIG, waldorf_reports
+
+
+def run_pirate(job, queue, timeout, directory, sources):
+    from crucible_kueue import Client, KueueError
+
+    name = job["metadata"]["name"]
+    client = Client()
+    try:
+        log = client.run(queue, job, timeout=timeout, results="/results")
+    except KueueError as error:
+        print(f"{name}: {error}", file=sys.stderr)
+        try:
+            tail = client.workload_logs("Job", name, container="guidellm", tail_lines=30, max_bytes=4096)
+            for entry in tail["logs"]:
+                print(entry.get("log", ""), file=sys.stderr)
+        except KueueError as log_error:
+            print(f"Could not retrieve the Job log: {log_error}", file=sys.stderr)
+        sys.exit(1)
+    print(log, file=sys.stderr)
+    files = client.results("Job", name, str(directory))
+    for source in sources.values():
+        filename = source.relative_to(directory).as_posix()
+        if filename not in files or not source.stat().st_size:
+            sys.exit(f"Kueue returned no {filename} for {name}. Collected files: {files}")
 
 
 def main():
@@ -52,33 +77,28 @@ def main():
             }},
         },
     }
-    client = Client()
-    print(f"Submitting {name} to {params['queue']} using {image}", file=sys.stderr, flush=True)
-    try:
-        log = client.run(params["queue"], job, timeout=params["seconds"] + 3000, results="/results")
-    except KueueError as error:
-        print(f"{name}: {error}", file=sys.stderr)
-        try:
-            tail = client.workload_logs("Job", name, container="guidellm", tail_lines=30, max_bytes=4096)
-            for entry in tail["logs"]:
-                print(entry.get("log", ""), file=sys.stderr)
-        except KueueError as log_error:
-            print(f"Could not retrieve the Job log: {log_error}", file=sys.stderr)
-        sys.exit(1)
-    print(log, file=sys.stderr)
-    with tempfile.TemporaryDirectory(dir=".") as temp:
-        files = client.results("Job", name, temp)
-        sources = report_paths(Path(temp), names)
-        for source in sources.values():
-            filename = source.relative_to(temp).as_posix()
-            if filename not in files or not source.stat().st_size:
-                sys.exit(f"Kueue returned no {filename} for {name}. Collected files: {files}")
+    namespace = params.get("target_namespace", "")
+    pull_secret = params.get("image_pull_secret", "")
+    if not namespace and (pull_secret or KUBECONFIG.is_file()):
+        sys.exit("Supply target_namespace for a Waldorf launch.")
+    target = {"target_namespace": namespace} if namespace else {"queue": params["queue"]}
+    print(f"Submitting {name} to {namespace or params['queue']} using {image}", file=sys.stderr, flush=True)
+    with tempfile.TemporaryDirectory(dir=".") as temp, ExitStack() as job_lifetime:
+        directory = Path(temp)
+        sources = report_paths(directory, names)
+        if namespace:
+            job_lifetime.enter_context(waldorf_reports(job, namespace, pull_secret, directory, sources))
+        else:
+            run_pirate(job, params["queue"], params["seconds"] + 3000, directory, sources)
         for kind, path in report_paths(output_dir, {}).items():
             path.parent.mkdir(parents=True, exist_ok=True)
             sources[kind].replace(path)
-    (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
-    print(json.dumps({"job": name, "queue": params["queue"]}))
+        (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
+    print(json.dumps({"job": name, **target}))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(str(error))
