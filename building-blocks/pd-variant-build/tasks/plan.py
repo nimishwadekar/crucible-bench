@@ -25,10 +25,10 @@ def resolve_commit(repo: str, ref: str) -> tuple[str, str, str]:
         raise ValueError(f"invalid ref: {ref!r}")
     branch = f"refs/heads/{name}"
     tag = f"refs/tags/{name}"
-    query = [branch] if kind == "branch" else [tag, f"{tag}^{{}}"] if kind == "tag" else [branch, tag, f"{tag}^{{}}"]
-    for candidate in query:
+    for candidate in [branch, tag]:
         if subprocess.run(["git", "check-ref-format", candidate], capture_output=True).returncode:
             raise ValueError(f"invalid ref: {ref!r}")
+    query = [branch] if kind == "branch" else [tag, f"{tag}^{{}}"] if kind == "tag" else [branch, tag, f"{tag}^{{}}"]
     result = subprocess.run(
         ["git", "ls-remote", repo, *query], capture_output=True, text=True, timeout=60
     )
