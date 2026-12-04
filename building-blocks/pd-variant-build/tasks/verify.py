@@ -22,6 +22,9 @@ import subprocess
 import sys
 
 # The probe runs inside the variant image. It prints one JSON object.
+# Creating a nixl agent instantiates the UCX backend (nixl's own README
+# install check), which dlopens libplugin_UCX.so and libucp — only then
+# do they appear in /proc/self/maps.
 PROBE = r"""
 import json, re, subprocess, sys
 
@@ -30,7 +33,7 @@ def probe():
     ucx_info = (out.stdout + out.stderr).strip()
     import nixl
     nixl_version = __import__("importlib.metadata", fromlist=["version"]).version("nixl-cu13")
-    # Which libucp is mapped into THIS process after importing nixl?
+    agent = nixl.nixl_agent("probe")   # instantiates the UCX backend
     mapped = None
     with open("/proc/self/maps") as maps:
         for line in maps:
@@ -41,8 +44,6 @@ def probe():
     if mapped:
         with open(mapped, "rb") as lib:
             blob = lib.read()
-        match = re.search(rb"v?1\.[0-9]+\.[0-9]+", blob[blob.find(b"UCX") : blob.find(b"UCX") + 4096]) \
-            if b"UCX" in blob else None
         strings = re.findall(rb"1\.[0-9]+\.[0-9]+", blob[: blob.find(b"\x00" * 64) if b"\x00" * 64 in blob else len(blob)])
         if strings:
             libucp_version = strings[0].decode()
@@ -91,7 +92,14 @@ def main() -> None:
     if run.get("exit") not in (None, 0):
         sys.exit(f"the probe exited {run.get('exit')}: {str(run.get('log_tail'))[-2000:]}")
     output = run.get("log_tail") or ""
-    lines = [line for line in output.splitlines() if line.strip().startswith("{")]
+    # buildit run prefixes log lines with "N:" line numbers; find the JSON
+    # after the prefix (the probe's print is the last such line).
+    lines = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        brace = stripped.find("{")
+        if brace != -1 and stripped.endswith("}"):
+            lines.append(stripped[brace:])
     if not lines:
         sys.exit(f"the probe printed no JSON; buildit run output: {output[-2000:]}")
     facts = json.loads(lines[-1])
