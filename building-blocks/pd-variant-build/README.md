@@ -22,11 +22,11 @@ Each UCX ref may be a tag, branch, or full 40-character commit SHA. Refs are res
 ## What each variant build does
 
 1. Installs the build toolchain and CUDA dev headers matching the base image's CUDA version.
-2. Compiles UCX from the config's ref into `/opt/ucx`, using NIXL CI's own configure flags (`contrib/configure-release-mt`, `--with-cuda`, `--with-verbs`, no gdrcopy) so the only variable between variants is the UCX version.
-3. Rebuilds NIXL from source against `/opt/ucx` and force-reinstalls the wheel over the stock package, removing the stock bundled UCX with it.
+2. Compiles UCX from the config's ref into `/usr/local`, using NIXL CI's own configure flags (`contrib/configure-release-mt`, `--with-cuda`, `--with-verbs`, no gdrcopy) so the only variable between variants is the UCX version.
+3. Rebuilds NIXL from source against `/usr/local` and force-reinstalls the wheel over the stock package, removing the stock bundled UCX with it.
 4. Bakes `/opt/pd-variant/BUILD_INFO.json` (base image, refs, commits, versions, build flags) into the image.
 
-The verification task then runs a container of the pushed image and checks that the `libucp` mapped into a live Python process after `import nixl` comes from our build — either `/opt/ucx/lib` or the rebuilt wheel's vendored directory — and that its version matches the config's ref. A variant whose plugin still loads the stock UCX fails verification.
+The verification task then runs a container of the pushed image and checks that the `libucp` mapped into a live Python process after `import nixl` comes from our build — either `/usr/local/lib` or the rebuilt wheel's vendored directory — and that its version matches the config's ref. A variant whose plugin still loads the stock UCX fails verification.
 
 ## Push destination
 

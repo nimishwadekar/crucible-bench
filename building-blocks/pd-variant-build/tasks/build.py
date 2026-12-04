@@ -53,7 +53,7 @@ def main() -> None:
         "NIXL_REF": plan["nixl_ref"],
     }
 
-    built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600",
+    built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600", "--ccache",
                     *sum((["--build-arg", f"{k}={v}"] for k, v in build_args.items()), []))
     if built.get("status") != "succeeded" or not built.get("build_id"):
         sys.exit(f"Buildit did not confirm a successful build: {built}")

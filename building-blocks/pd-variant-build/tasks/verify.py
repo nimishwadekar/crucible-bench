@@ -3,10 +3,10 @@
 
 Runs a container of the pushed image through buildit run and checks three things:
 
-1. ucx_info -v reports the UCX version we built (/opt/ucx is ours by construction);
+1. ucx_info -v reports the UCX version we built (/usr/local is ours by construction);
 2. import nixl works and reports the expected NIXL version;
 3. the libucp mapped into a live python process comes from OUR build — either
-   /opt/ucx/lib (external linkage) or the nixl package's vendored directory
+   /usr/local/lib (external linkage) or the nixl package's vendored directory
    (wheel-bundled linkage) — and its version string matches the config's ref.
 
 Check 3 is the one that makes the experiment honest: the stock nixl wheel bundles
@@ -26,10 +26,10 @@ PROBE = r"""
 import json, re, subprocess, sys
 
 def probe():
-    out = subprocess.run(["/opt/ucx/bin/ucx_info", "-v"], capture_output=True, text=True)
+    out = subprocess.run(["/usr/local/bin/ucx_info", "-v"], capture_output=True, text=True)
     ucx_info = (out.stdout + out.stderr).strip()
     import nixl
-    nixl_version = nixl.__version__ if hasattr(nixl, "__version__") else "unknown"
+    nixl_version = __import__("importlib.metadata", fromlist=["version"]).version("nixl-cu13")
     # Which libucp is mapped into THIS process after importing nixl?
     mapped = None
     with open("/proc/self/maps") as maps:
@@ -99,9 +99,9 @@ def main() -> None:
     ucx_load_path = facts.get("ucx_load_path") or ""
     if not ucx_load_path:
         sys.exit("no libucp is mapped after importing nixl; the UCX plugin did not load")
-    ours = ucx_load_path.startswith("/opt/ucx/") or "/nixl" in ucx_load_path
+    ours = ucx_load_path.startswith("/usr/local/") or "/nixl" in ucx_load_path
     if not ours:
-        sys.exit(f"libucp loaded from {ucx_load_path!r}, which is neither /opt/ucx nor the nixl package")
+        sys.exit(f"libucp loaded from {ucx_load_path!r}, which is neither /usr/local nor the nixl package")
 
     expected = re.search(r"v?(\d+\.\d+\.\d+)", ucx_ref)
     found = facts.get("libucp_version") or ""
