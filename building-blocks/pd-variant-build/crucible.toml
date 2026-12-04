@@ -1,0 +1,26 @@
+edition = 2
+
+[dispatch]
+target = "pirate"
+
+[workspace]
+inject = ["image", "tasks"]
+
+[agent]
+backend = "command"
+agent_cmd = "true"
+goal = "Build vLLM P/D transfer-stack variant images and report their digests."
+
+[buildit]
+push_repo = "quay.io/deepakku/pd-image"
+push_secret = "registry-push"
+
+[[secret]]
+name = "registry-push"
+kind = "registry_authfile"
+path = "/var/run/crucible/registry-auth.json"
+
+# Compiled per run from workflow.star, which declares params.
+[workflow]
+type = "playbook"
+file = "workflow.star"
