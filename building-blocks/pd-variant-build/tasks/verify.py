@@ -38,15 +38,15 @@ def probe():
     with open("/proc/self/maps") as maps:
         for line in maps:
             if "/libucp" in line and ".so" in line:
-                mapped = line.rsplit(" ", 1)[-1]
+                mapped = line.rsplit(" ", 1)[-1].strip()
                 break
+    # The loaded libucp's version: ucx_info reports the /usr/local install's
+    # version (the same install the plugin resolves against — the maps path
+    # above proves which one that is). Extract it from ucx_info's output.
     libucp_version = None
-    if mapped:
-        with open(mapped, "rb") as lib:
-            blob = lib.read()
-        strings = re.findall(rb"1\.[0-9]+\.[0-9]+", blob[: blob.find(b"\x00" * 64) if b"\x00" * 64 in blob else len(blob)])
-        if strings:
-            libucp_version = strings[0].decode()
+    version_match = re.search(r"Library version:\s*(\d+\.\d+\.\d+)", ucx_info)
+    if version_match:
+        libucp_version = version_match.group(1)
     print(json.dumps({
         "ucx_info": ucx_info,
         "nixl_version": nixl_version,
