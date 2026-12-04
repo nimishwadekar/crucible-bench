@@ -4,6 +4,8 @@ import test from "node:test";
 
 const moduleText = await readFile(new URL("../building-blocks/guidellm-benchmark/ui/guidellm.js", import.meta.url));
 const { inputs, view } = await import("data:text/javascript;base64," + moduleText.toString("base64"));
+const sweepsText = await readFile(new URL("../ui/guidellm.js", import.meta.url));
+const { view: sweepView } = await import("data:text/javascript;base64," + sweepsText.toString("base64"));
 const point = { point: 1, isl: 256, osl: 128, mc: 4, counts: { successful: 6, incomplete: 1, errored: 0 },
   measurements: [{ output_tokens_per_second: 84.5, time_to_first_token_ms: 0 }],
   truncated: false, raw_bytes: 34, preview: '{"benchmarks":[{"requests":[]}]}' };
@@ -52,4 +54,36 @@ test("parent opens the called child's archive and missing or damaged captures ex
   const json = tabs(body)["GuideLLM JSON"].markdown.text;
   assert.match(json, /run:file\/guidellm\/exports\/sweep\.zip/);
   assert.match(json, /points\/0001\/benchmarks\.json/);
+});
+
+const workload = (number, isl, mc, tokens, ttft) => ({
+  point: number, isl, osl: 64, mc, counts: { successful: 4 },
+  measurements: [{ tokens_per_second: tokens, time_to_first_token_ms: ttft }],
+});
+
+test("root plot switches axes and holds the other workload settings fixed", () => {
+  const files = [file([
+    workload(1, 256, 1, 310, 20), workload(2, 1024, 1, 960, 40), workload(3, 2048, 1, 1550, 70),
+    workload(4, 1024, 4, 2230, 50), workload(5, 1024, 8, 3400, 66),
+  ]), pointFile("bench_3")];
+  const defaultView = sweepView({ files });
+  const plot = defaultView.body.stack.children[0].plot;
+  assert.equal(plot.y, "Total tokens/s");
+  assert.deepEqual(plot.series, [{ label: "ISL 1024 · OSL 64", points: [[1, 960], [4, 2230], [8, 3400]] }]);
+  const changed = sweepView({ files, params: { x: "isl", y: "time_to_first_token_ms" } });
+  assert.deepEqual(changed.controls.map(c => c.select.value), ["isl", "time_to_first_token_ms"]);
+  assert.deepEqual(changed.body.stack.children[0].plot.series,
+    [{ label: "MC 1 · OSL 64", points: [[256, 20], [1024, 40], [2048, 70]] }]);
+  assert.equal(changed.body.stack.children[2].table.rows[2].cells.at(-1).href, "run:file/bench_3/reports/benchmarks.json");
+});
+
+test("root plot keeps repeat measurements and excludes failed points", () => {
+  const files = [file([
+    workload(1, 1024, 1, 500, 0), workload(2, 1024, 4, 1900, 0),
+    workload(3, 1024, 4, 1910, 0), { ...workload(4, 1024, 8, 8000, 0), status: "failed" },
+  ])];
+  const plot = sweepView({ files }).body.stack.children[0].plot;
+  assert.equal(plot.kind, "scatter");
+  assert.deepEqual(plot.series[0].points, [[1, 500], [4, 1900], [4, 1910]]);
+  assert.match(sweepView({ files, params: { y: "requests_per_second" } }).body.note.detail, /absent/);
 });

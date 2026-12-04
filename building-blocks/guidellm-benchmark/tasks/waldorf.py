@@ -89,7 +89,8 @@ def prepare_job(job, paths, pull_secret):
     container["securityContext"] = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
     container["volumeMounts"] = [{"name": "reports", "mountPath": "/results"}]
     container["workingDir"] = "/tmp"
-    container["env"] = [{"name": "HOME", "value": "/tmp"}, {"name": "HF_HOME", "value": "/tmp/huggingface"}]
+    container["env"] = [{"name": "HOME", "value": "/tmp"}, {"name": "HF_HOME", "value": "/tmp/huggingface"},
+                        *container.get("env", [])]
     container["args"] = [READY, RECEIVED, json.dumps(paths), *container["command"], *container["args"]]
     container["command"] = [container["command"][0], "-c", WORKER.read_text()]
     container["readinessProbe"] = {"exec": {"command": ["test", "-s", READY]}, "periodSeconds": 5}

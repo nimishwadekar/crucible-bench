@@ -1,6 +1,6 @@
 """Exercise the Waldorf submit task, pod command, report transfer and parent exports offline."""
 
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import json
 import os
 from pathlib import Path
@@ -169,6 +169,41 @@ class WaldorfTest(unittest.TestCase):
             self.submit()
         point = json.loads(Path("reports/point.json").read_text())
         self.assertEqual((point["point"], point["isl"], point["osl"], point["mc"]), (3, 256, 16, 1))
+        self.assertEqual(Path("reports/benchmarks.json").read_bytes(), RAW)
+
+    def test_combined_workflow_uses_the_upstream_image_and_deployed_tokenizer(self):
+        self.build.unlink()
+        self.params = {"target_namespace": "test-ns", "seconds": 10, "workload_points": ["32:16:2"]}
+        model, revision = "org/model", "a" * 40
+        task = "deploy_llm_d_pd"
+        evidence = Path("inputs") / task / "deployment.json"
+        evidence.parent.mkdir(parents=True)
+        evidence.write_text(json.dumps({"model": model, "modelRevision": revision, "hfSecret": "release-hf"}))
+        Path("inputs.json").write_text(json.dumps({"params": self.params, task: {"status": "pass", "output": {
+            "service": ENDPOINT, "model": model, "namespace": "test-ns"}}}))
+
+        @contextmanager
+        def fixture_job(job, namespace, pull_secret, directory, sources):
+            self.assertEqual((namespace, pull_secret), ("test-ns", ""))
+            waldorf.prepare_job(job, {}, "")
+            container, = job["spec"]["template"]["spec"]["containers"]
+            self.assertEqual(container["image"], submit.GUIDELLM_IMAGE)
+            self.assertEqual(container["args"][3:7], ["/opt/app-root/bin/python3", "-c",
+                                                      submit.BENCHMARK_SCRIPT.read_text(), ENDPOINT])
+            for key, value in (("model", model), ("tokenizer", model), ("tokenizer-revision", revision)):
+                self.assertEqual(container["args"][container["args"].index("--" + key) + 1], value)
+            self.assertIn({"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "release-hf", "key": "HF_TOKEN"}}},
+                          container["env"])
+            for kind, data in (("csv", CSV), ("html", HTML), ("json", RAW)):
+                sources[kind].write_bytes(data)
+            yield
+
+        with patch.object(sys, "argv", ["submit.py", "--deployment-from", task]), \
+                patch.object(submit, "waldorf_reports", fixture_job):
+            submit.main()
+        point = json.loads(Path("reports/point.json").read_text())
+        self.assertEqual(point["tokenizer_revision"], revision)
+        self.assertEqual(point["image"], submit.GUIDELLM_IMAGE)
         self.assertEqual(Path("reports/benchmarks.json").read_bytes(), RAW)
 
     def test_incomplete_download_fails_and_cleans_up(self):

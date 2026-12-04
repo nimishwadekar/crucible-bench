@@ -6,10 +6,12 @@ import subprocess
 import sys
 import tempfile
 from urllib.parse import quote
+from uuid import uuid4
 
 from deploy import (
-    DEFAULT_ENGINE_IMAGE, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, RDMA_EXTENDED_RESOURCE, check_target_apis, credentials,
-    fetch, install_kubectl, kube_command, registry_entries, release_version, run, target_context,
+    BENCH_RELEASE_PREFIX, DEFAULT_ENGINE_IMAGE, DEFAULT_MODEL, DEFAULT_MODEL_REVISION, MAX_MODEL_LEN, RDMA_EXTENDED_RESOURCE,
+    check_target_apis, credentials, fetch, install_kubectl, kube_command, registry_entries, release_version, run,
+    target_context,
 )
 
 
@@ -154,7 +156,17 @@ def worker_environment(params, transport):
 
 def check(params, cluster, rdma):
     release_version(params)
-    release = params["release_name"]
+    managed = "workload_points" in params
+    ownership = {}
+    if managed:
+        workloads = json.loads(Path("inputs/validate_workloads/workloads.json").read_text())
+        for number, point in enumerate(workloads, 1):
+            if point["isl"] + point["osl"] >= MAX_MODEL_LEN:
+                raise ValueError(f"Workload point {number}: ISL + OSL must be below the {MAX_MODEL_LEN}-token "
+                                 "vLLM context limit to leave room for chat formatting")
+        attempt = uuid4().hex[:12]
+        ownership = {"release": BENCH_RELEASE_PREFIX + attempt, "attempt": attempt}
+    release = ownership.get("release") or params["release_name"]
     if not re.fullmatch(r"[a-z]([a-z0-9-]{0,38}[a-z0-9])?", release):
         raise ValueError("Invalid release_name")
     roles = worker_roles(params)
@@ -196,6 +208,7 @@ def check(params, cluster, rdma):
         and all(role["tp"] == 1 for role in roles.values())
     ) else "unverified"
     result = {
+        **ownership,
         "model": model, "modelRevision": revision, "servedModelName": model, "engineImage": image,
         "roles": roles, "nodeSelector": cluster["node_selector"], "separateNodes": separate_nodes, "kueueQueue": queue,
         "targetCluster": params.get("target_cluster", "").strip() or cluster.get("target_cluster", ""),

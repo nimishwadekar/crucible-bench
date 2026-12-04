@@ -2,6 +2,8 @@
 
 Crucible runs this deployment building block on `pirate` and installs llm-d into an existing namespace on the target cluster. A successful run returns the in-cluster HTTP endpoint and served model for a downstream benchmark and leaves the Helm release running. [Cross-cluster pod deploy](../cross-cluster-pod-deploy/README.md)
 
+The [combined root pack](../../README.md#deploy-and-benchmark-one-vllm-image) reuses these deployment tasks, runs the GuideLLM suite in the target namespace, and tears down its release after report collection.
+
 At runtime, `llm_d_version` selects the upstream NVIDIA vLLM P/D guide by Git tag. The workflow downloads its `DisaggregatedSet`, ServiceAccount, router values, and release sidecar reference, then pulls the router chart version declared by that guide from GHCR. Crucible applies the per-role TP and replica counts, model and image, credentials, placement, and discovered RDMA resource to those files before Helm installs them as one release. `deployment.json` records the source tag, file hashes, router chart digest, and sidecar image. [Upstream v1.0.0 P/D guide](https://github.com/llm-d/llm-d/blob/v1.0.0/guides/pd-disaggregation/README.md)
 
 Waldorf runs with `RedHatAI/Meta-Llama-3.1-70B-Instruct-FP8`, two TP=1 prefill workers, and one TP=2 decode worker passed over both TCP and RDMA.
@@ -19,11 +21,11 @@ Waldorf runs with `RedHatAI/Meta-Llama-3.1-70B-Instruct-FP8`, two TP=1 prefill w
 | --- | --- |
 | `target_cluster` | Optional cluster name for run records, such as `waldorf`. Bind a Crucible `kubeconfig` secret as `target-kubeconfig` to select the actual cluster. |
 | `target_namespace` | Existing target namespace. It must match the namespace in the exported kubeconfig. |
-| `release_name` | Helm release name in the target namespace. Defaults to `crucible-pd-bench`. Choose a unique lowercase DNS label of up to 40 characters starting with a letter. |
+| `release_name` | Helm release name in the target namespace. Defaults to `crucible-pd-bench`. Choose a unique lowercase DNS label starting with a letter. The pack accepts up to 40 characters, and target controllers can impose shorter limits for generated worker names. |
 | `llm_d_version` | Upstream tag in `vX.Y.Z` form. Defaults to `v1.0.0`. The tag must publish the NVIDIA vLLM P/D guide and router chart. |
 | `model` | Hugging Face model ID. Defaults to `Qwen/Qwen3-0.6B`. Bind a Crucible `opaque` secret containing a Hugging Face read token as `hf-token`. |
 | `model_revision` | Optional Hugging Face branch, tag, or commit SHA. With no revision specified, `Qwen/Qwen3-0.6B` uses commit `c1899de289a04d12100db370d81485cdf75e47ca`. For other models, the workflow resolves the default branch to a commit. |
-| `vllm_image` | Registry-qualified image for both worker roles. Defaults to `docker.io/vllm/vllm-openai:v0.30.0`. For an authenticated registry, bind a Crucible `registry_authfile` secret with Docker registry credentials as `registry-auth`. |
+| `vllm_image` | Registry-qualified image for both worker roles. Defaults to `docker.io/vllm/vllm-openai:v0.30.0`. Workers resolve tagged images at startup. Supply a digest to use the same build across benchmark runs. For an authenticated registry, bind a Crucible `registry_authfile` secret with Docker registry credentials as `registry-auth`. |
 | `prefill_replicas` | Number of prefill workers. Defaults to 1. |
 | `prefill_tp` | GPUs per prefill worker. Defaults to TP=1. |
 | `decode_replicas` | Number of decode workers. Defaults to 1. |

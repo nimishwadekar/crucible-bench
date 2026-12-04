@@ -15,6 +15,7 @@ def main():
         parser.add_argument(f"--{flag}", type=int, required=True)
     parser.add_argument("--model")
     parser.add_argument("--tokenizer")
+    parser.add_argument("--tokenizer-revision")
     parser.add_argument("--output-dir", type=Path, default=Path.cwd())
     parser.add_argument("--csv-output", type=Path, default=Path("benchmarks.csv"))
     parser.add_argument("--html-output", type=Path, default=Path("benchmarks.html"))
@@ -39,7 +40,10 @@ def main():
         "--disable-console-interactive",
     ]
     if args.tokenizer:
-        command += ["--tokenizer", json.dumps({"kind": "huggingface_auto", "model": args.tokenizer})]
+        tokenizer = {"kind": "huggingface_auto", "model": args.tokenizer}
+        if args.tokenizer_revision:
+            tokenizer["load_kwargs"] = {"revision": args.tokenizer_revision}
+        command += ["--tokenizer", json.dumps(tokenizer)]
     for kind in ("csv", "html", "json"):
         output = getattr(args, f"{kind}_output")
         if output is None:

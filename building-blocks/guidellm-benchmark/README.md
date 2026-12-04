@@ -6,6 +6,8 @@ The image includes the benchmark runner at `/opt/benchmark.py` and each Python m
 
 ## Wire the benchmark into the parent workflow
 
+The [root workflow](../../README.md#deploy-and-benchmark-one-vllm-image) connects this benchmark runner to the llm-d deployment, uses the upstream GuideLLM image directly, and [plots its ordered ISL and MC sweeps](../../README.md#plot-the-sweep-in-crucible). Use the instructions below to embed the Buildit-backed benchmark in another playbook.
+
 Use the same `target_namespace` parameter and `target-kubeconfig` secret binding as the llm-d deployment. Inject the benchmark's `image/` and `tasks/` directories into the parent workspace. Copy the benchmark parameters, `build`, `benchmark_tasks` and `verify` definitions from [workflow.star](workflow.star). Keep their task names because downstream tasks read the artifacts staged under those names.
 
 The deployment's `deploy_llm_d_pd` task emits `service`, for example `http://<release>-epp.<namespace>.svc:80`. In the parent, replace the assignment to `benches` with the one below. Every point receives the deployment output. Keep `verify` after this assignment and include `[build, deployment] + benches + [verify]` in the parent graph. The parent can omit the standalone `endpoint` parameter when it uses this dependency.
@@ -61,7 +63,7 @@ A parent depending on `verify` can run `python3 tasks/report_files.py --task ver
 
 ## Open the dashboard
 
-In Crucible Desktop, enable **Settings → Draw pack views**, open a run of this pack, and choose **Panes → Report**. Results appear when `verify` captures `exports/dashboard.json`. Runs made with earlier pack versions have their original reports in **Files**.
+In Crucible Playbooks, enable **Settings → Views → Draw pack views**, open a run of this pack, and choose **Panes → Report**. Results appear when `verify` captures `exports/dashboard.json`. Runs made with earlier pack versions have their original reports in **Files**.
 
 - **GuideLLM JSON** opens directly for a single point. For a sweep, open this tab and select a workload row. The pane shows the formatted native JSON, including request details when present. A **JSON preview (truncated)** label marks a partial document. Use **Full JSON** on a controller run to open the original, or extract `points/NNNN/benchmarks.json` from `exports/sweep.zip`.
 - **Measurements** compares ISL, OSL and MC with mean output tokens per second and mean time to first token in milliseconds for successful requests. Each native benchmark has its own row. A dash means the metric was absent or its distribution contained zero observations. The request counts above the tabs cover all verified points. [GuideLLM metric definitions](https://github.com/vllm-project/guidellm/blob/v0.8.1/src/guidellm/benchmark/schemas/metrics.py)

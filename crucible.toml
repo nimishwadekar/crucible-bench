@@ -1,0 +1,42 @@
+edition = 2
+
+[workspace]
+inject = [
+    "building-blocks/cross-cluster-llm-d-pd/deploy.py",
+    "building-blocks/cross-cluster-llm-d-pd/preflight.py",
+    "building-blocks/cross-cluster-llm-d-pd/probe.py",
+    "building-blocks/guidellm-benchmark/image/benchmark.py",
+    "building-blocks/guidellm-benchmark/tasks",
+]
+
+[agent]
+backend = "openshell"
+harness = "claude"
+sandbox_image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
+goal = "Deploy llm-d prefill/decode inference on a target cluster and benchmark it with GuideLLM."
+
+[agent.sandbox.discovery]
+image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
+secrets = []
+
+[dispatch]
+target = "pirate"
+
+[[secret]]
+name = "target-kubeconfig"
+kind = "kubeconfig"
+path = "/var/run/crucible-target/kubeconfig"
+
+[[secret]]
+name = "registry-auth"
+kind = "registry_authfile"
+path = "/var/run/crucible-target/registry-auth.json"
+
+[[secret]]
+name = "hf-token"
+kind = "opaque"
+path = "/var/run/crucible-target/hf-token"
+
+[workflow]
+type = "playbook"
+file = "workflow.star"

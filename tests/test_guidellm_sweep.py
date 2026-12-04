@@ -35,6 +35,13 @@ class SweepTest(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "Invalid mc value"):
                 next(points({**self.params, "mc_values": ["1", bad]}))
 
+    def test_explicit_workloads_keep_order_without_cross_product(self):
+        self.assertEqual(list(points({"workload_points": ["512:32:8", "256:16:1", "512:32:8"]})), [
+            {"isl": 512, "osl": 32, "mc": 8}, {"isl": 256, "osl": 16, "mc": 1}, {"isl": 512, "osl": 32, "mc": 8},
+        ])
+        with self.assertRaisesRegex(ValueError, "Workload point 2"):
+            next(points({"workload_points": ["512:32:8", "1:1:0"]}))
+
     def test_bundle_retains_each_repetition_and_rejects_a_bad_second_point(self):
         self.params.update(mc_values=["4", "4"], csv_output="raw/summary.csv", html_output="view/index.html")
         with tempfile.TemporaryDirectory() as temp, chdir(temp):
@@ -84,6 +91,7 @@ class SweepTest(unittest.TestCase):
     def test_preview_preserves_unicode_zero_and_separate_native_benchmarks(self):
         doc = {"metadata": {"model": "模型"}, "benchmarks": [
             {"metrics": {"time_to_first_token_ms": {"successful": {"mean": 0, "count": 1}},
+                         "tokens_per_second": {"successful": {"mean": 1200, "count": 12}},
                          "output_tokens_per_second": {"successful": {"mean": 45.125}, "total": {"mean": 99}}}},
             {"metrics": {"time_to_first_token_ms": {"successful": {"mean": 0.0, "count": 0}},
                          "output_tokens_per_second": {"successful": {"mean": False}}}}]}
@@ -92,7 +100,9 @@ class SweepTest(unittest.TestCase):
         point = dashboard_point(doc, len(formatted), size, {})
         self.assertEqual(json.loads(point["preview"]), doc)
         self.assertFalse(point["truncated"])
-        self.assertEqual(point["measurements"], [{"time_to_first_token_ms": 0, "output_tokens_per_second": 45.125}, {}])
+        self.assertEqual(point["measurements"], [
+            {"time_to_first_token_ms": 0, "tokens_per_second": 1200, "output_tokens_per_second": 45.125}, {},
+        ])
         shortened = dashboard_point(doc, len(formatted) - 1, size, {})
         self.assertTrue(shortened["truncated"])
         self.assertEqual(shortened["preview"], formatted[:-1])

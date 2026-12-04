@@ -27,11 +27,13 @@ DEFAULT_LLM_D_VERSION = "v1.0.0"
 DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 DEFAULT_MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
 DEFAULT_ENGINE_IMAGE = "docker.io/vllm/vllm-openai:v0.30.0"
+MAX_MODEL_LEN = 4096
 PROBE_IMAGE = "docker.io/library/python:3.12.12-slim"
 RDMA_EXTENDED_RESOURCE = "extended-resource"
 WORKER_LABEL = "app.kubernetes.io/instance"
 ROLE_LABEL = "llm-d.ai/role"
 ATTEMPT_LABEL = "crucible-attempt"
+BENCH_RELEASE_PREFIX = "crux-pd-bench-"
 SET_RESOURCE = "disaggregatedsets.disaggregatedset.x-k8s.io"
 POOL_RESOURCE = "inferencepools.inference.networking.k8s.io"
 REQUIRED_TARGET_APIS = (
@@ -301,6 +303,7 @@ def patch_workers(workers, account, sidecar_image, release, config):
 
 def patch_modelserver(server, tp, config):
     server["image"] = config["engineImage"]
+    server["imagePullPolicy"] = "IfNotPresent" if "@sha256:" in server["image"] else "Always"
     upstream_model, *args = server["args"]
     if upstream_model.startswith("-") or "--kv-transfer-config" not in args:
         raise ValueError("Upstream guide must pass the model and NIXL config as vLLM arguments")
@@ -316,7 +319,7 @@ def patch_modelserver(server, tp, config):
     args[kv_index] = json.dumps(kv, separators=(",", ":"))
     server["args"] = [config["model"], *args, f"--tensor-parallel-size={tp}",
                       f"--revision={config['modelRevision']}", f"--served-model-name={config['servedModelName']}",
-                      "--max-model-len=4096", "--enforce-eager"]
+                      f"--max-model-len={MAX_MODEL_LEN}", "--enforce-eager"]
     env = {entry["name"]: entry for entry in server.get("env", []) if entry["name"] != "HF_TOKEN"}
     nixl_port, = [item["containerPort"] for item in server["ports"] if item["name"] == "nixl"]
     values = {"HOME": "/workspace", "HF_HOME": "/workspace/huggingface",
@@ -441,11 +444,12 @@ def check_target_apis(kube):
     return available
 
 
-def preflight(kube, helm, install_args, release):
+def preflight(kube, helm, install_args, release, *, benchmark=False):
     existing = output(kube + ["get", "secrets", "-l", f"owner=helm,name={release}", "-o", "name"])
     if existing.strip():
         raise RuntimeError(f"Helm release {release} already exists in the target namespace")
-    for resource, verbs in PERMISSIONS.items():
+    permissions = {**PERMISSIONS, "pods/exec": "get create"} if benchmark else PERMISSIONS
+    for resource, verbs in permissions.items():
         for verb in verbs.split():
             kind, _, subresource = resource.partition("/")
             args = ["auth", "can-i", verb, kind, "--quiet"]
@@ -640,7 +644,30 @@ def rollback(kube, helm, release, marker, selector):
         leftover = output(kube + ["get", "pods", "-l", f"{selector},{ROLE_LABEL}", "-o", "name"])
         if leftover.strip():
             raise RuntimeError(f"Workers are still present after uninstalling {release}")
-        progress(f"Removed failed Helm release {release}")
+        progress(f"Removed Helm release {release}")
+    return bool(owned.strip())
+
+
+def cleanup(namespace, config_file):
+    report = Path("cleanup.json")
+    result = {"namespace": namespace, "status": "not_started"}
+    if config_file.is_file():
+        config = json.loads(config_file.read_text())
+        release, attempt = config["release"], config["attempt"]
+        if not re.fullmatch(r"[0-9a-f]{12}", attempt) or release != BENCH_RELEASE_PREFIX + attempt:
+            raise ValueError("Invalid Helm release ownership record")
+        result.update(release=release, status="unconfirmed")
+        report.write_text(json.dumps(result, indent=2) + "\n")
+        context, _ = target_context(namespace)
+        with tempfile.TemporaryDirectory(prefix="crucible-llm-d-cleanup-") as temporary:
+            directory = Path(temporary)
+            helm_binary, kubectl_binary = runner_tools(directory)
+            kube = kube_command(kubectl_binary, directory, context, namespace)
+            helm = [helm_binary, "--kube-context", context, "--kubeconfig", str(KUBECONFIG), "--namespace", namespace]
+            removed = rollback(kube, helm, release, f"{ATTEMPT_LABEL}={attempt}", f"{WORKER_LABEL}={release}")
+        result["status"] = "removed" if removed else "already_absent"
+    report.write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result), flush=True)
 
 
 def deploy(directory, version, namespace, release, config, ready_timeout):
@@ -655,11 +682,11 @@ def deploy(directory, version, namespace, release, config, ready_timeout):
     progress(f"Fetching llm-d {version} deployment files and router chart")
     chart, values, worker_ports, provenance = prepare_chart(directory, helm_binary, version, release, config)
     selector = f"{WORKER_LABEL}={release}"
-    attempt = uuid4().hex[:12]
+    attempt = config.get("attempt") or uuid4().hex[:12]
     marker = f"{ATTEMPT_LABEL}={attempt}"
     install = ["install", release, str(chart), *values, "--skip-crds", "--labels", marker]
     progress(f"Checking {host} namespace {namespace} for Helm release {release}")
-    preflight(kube, helm, install, release)
+    preflight(kube, helm, install, release, benchmark="attempt" in config)
     if config["pullSecret"] and not config["managedPullSecret"]:
         kind = output(kube + ["get", "secret", config["pullSecret"], "-o", "jsonpath={.type}"])
         if kind not in ("kubernetes.io/dockerconfigjson", "kubernetes.io/dockercfg"):
@@ -739,14 +766,18 @@ def deploy(directory, version, namespace, release, config, ready_timeout):
 
 def main():
     params = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())["params"]
-    version = release_version(params)
     namespace = params["target_namespace"]
-    release = params["release_name"]
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", namespace):
         raise ValueError("Invalid target_namespace")
+    config_file = Path("inputs/check_deployment_config/deployment-config.json")
+    if sys.argv[1:] == ["--cleanup"]:
+        cleanup(namespace, config_file)
+        return
+    version = release_version(params)
+    config = json.loads(config_file.read_text())
+    release = config.get("release") or params["release_name"]
     if not re.fullmatch(r"[a-z]([a-z0-9-]{0,38}[a-z0-9])?", release):
         raise ValueError("Invalid release_name")
-    config = json.loads(Path("inputs/check_deployment_config/deployment-config.json").read_text())
     ready_minutes = params.get("ready_timeout_minutes", 30)
     if type(ready_minutes) is not int or not 1 <= ready_minutes <= 300:
         raise ValueError("ready_timeout_minutes must be an integer from 1 to 300")

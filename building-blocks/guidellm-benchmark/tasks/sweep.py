@@ -1,12 +1,32 @@
-"""Expand the workflow's ordered ISL, OSL and MC axes."""
+"""Read explicit workloads or expand the standalone benchmark's sweep axes."""
 
 from itertools import product
+import json
+import os
+from pathlib import Path
+import re
+import sys
 
 
 AXES = ("isl", "osl", "mc")
 
 
 def points(params):
+    if "workload_points" in params:
+        values = params["workload_points"]
+        if not isinstance(values, list) or not values:
+            raise ValueError("Supply at least one workload point in ISL:OSL:MC format")
+        workloads = []
+        for number, value in enumerate(values, 1):
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+", value.strip()):
+                raise ValueError(f"Workload point {number} must be ISL:OSL:MC with positive integers")
+            counts = tuple(map(int, value.split(":")))
+            if min(counts) < 1:
+                raise ValueError(f"Workload point {number} must use positive ISL, OSL, and MC")
+            workloads.append(dict(zip(AXES, counts)))
+        yield from workloads
+        return
+
     axes = []
     for key in AXES:
         values = params.get(key + "_values", [])
@@ -21,3 +41,12 @@ def points(params):
         axes.append(axis)
     for combination in product(*axes):
         yield dict(zip(AXES, combination))
+
+
+if __name__ == "__main__":
+    try:
+        params = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())["params"]
+        Path("workloads.json").write_text(json.dumps(list(points(params)), indent=2) + "\n")
+        print("{}")
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))

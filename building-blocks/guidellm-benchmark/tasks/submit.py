@@ -16,6 +16,10 @@ from sweep import AXES, points
 from waldorf import KUBECONFIG, waldorf_reports
 
 
+GUIDELLM_IMAGE = "ghcr.io/vllm-project/guidellm:v0.8.1@sha256:015b22441020e6014b4c06d89882921eb29e9b9a6f2e274b253afef4029aa081"
+BENCHMARK_SCRIPT = Path(__file__).resolve().parents[1] / "image/benchmark.py"
+
+
 def run_pirate(job, queue, timeout, directory, sources):
     from crucible_kueue import Client, KueueError
 
@@ -42,8 +46,11 @@ def run_pirate(job, queue, timeout, directory, sources):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint-from", nargs=2, metavar=("TASK", "FIELD"),
-                        help="use a dependency's emitted endpoint in a larger graph")
+    endpoint_source = parser.add_mutually_exclusive_group()
+    endpoint_source.add_argument("--endpoint-from", nargs=2, metavar=("TASK", "FIELD"),
+                                 help="use a dependency's emitted endpoint in a larger graph")
+    endpoint_source.add_argument("--deployment-from", metavar="TASK",
+                                 help="run the upstream GuideLLM image against a settled deployment")
     parser.add_argument("--point", type=int, default=1, help="one-based sweep point")
     options = parser.parse_args()
     inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
@@ -53,10 +60,36 @@ def main():
     point = next(islice(points(params), options.point - 1, None), None)
     if point is None:
         parser.error("--point exceeds the configured sweep")
+    model, tokenizer = params.get("model", ""), params.get("tokenizer", "")
+    namespace = params.get("target_namespace", "")
+    pull_secret = params.get("image_pull_secret", "")
+    variables = []
+    command = ["/opt/app-root/bin/python3", "/opt/benchmark.py"]
+    tokenizer_revision = ""
+    if options.deployment_from:
+        task = options.deployment_from
+        result = inputs[task]
+        if result["status"] != "pass":
+            sys.exit(f"Serving deployment {task} did not pass")
+        deployed = result["output"]
+        endpoint, model = deployed["service"], deployed["model"]
+        if not namespace or namespace != deployed["namespace"]:
+            sys.exit("GuideLLM must run in the deployment's target namespace")
+        evidence = json.loads((Path("inputs") / task / "deployment.json").read_text())
+        tokenizer, tokenizer_revision = evidence["model"], evidence["modelRevision"]
+        image = GUIDELLM_IMAGE
+        command = ["/opt/app-root/bin/python3", "-c", BENCHMARK_SCRIPT.read_text()]
+        variables.append({"name": "PATH", "value": "/opt/app-root/bin:/usr/local/bin:/usr/bin:/bin"})
+        if evidence["hfSecret"]:
+            variables.append({"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {
+                "name": evidence["hfSecret"], "key": "HF_TOKEN",
+            }}})
+    else:
+        image = json.loads(Path("inputs/build/results/build.json").read_text())["image"]
     if options.endpoint_from:
         task, field = options.endpoint_from
         endpoint = inputs[task][field]
-    else:
+    elif not options.deployment_from:
         endpoint = params["endpoint"]
     output_dir = Path("reports")
     requested = report_paths(output_dir, params)
@@ -64,16 +97,16 @@ def main():
     # The JSON file shares the remote results directory with caller-selected paths.
     occupied = {Path(name).parts[0] for name in names.values()}
     raw_name = next(n for n in ("benchmarks.json", "guidellm.json", "requests.json") if n not in occupied)
-    image = json.loads(Path("inputs/build/results/build.json").read_text())["image"]
     name = f"guidellm-{uuid.uuid4().hex[:16]}"
     args = [endpoint, "--output-dir", "/results", "--json-output", raw_name]
     for key, value in names.items():
         args.extend(["--" + key.replace("_", "-"), value])
     for key, value in point.items():
         args.extend(["--" + key, str(value)])
-    for key in ("seconds", "model", "tokenizer"):
-        if params.get(key):
-            args.extend(["--" + key, str(params[key])])
+    args.extend(["--seconds", str(params["seconds"])])
+    for key, value in (("model", model), ("tokenizer", tokenizer), ("tokenizer-revision", tokenizer_revision)):
+        if value:
+            args.extend(["--" + key, value])
     resources = {"cpu": "2", "memory": "4Gi"}
     job = {
         "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name},
@@ -84,14 +117,14 @@ def main():
                 "restartPolicy": "Never",
                 "containers": [{
                     "name": "guidellm", "image": image,
-                    "command": ["/opt/app-root/bin/python3", "/opt/benchmark.py"], "args": args,
+                    "command": command, "args": args,
                     "resources": {"requests": resources, "limits": resources},
                 }],
             }},
         },
     }
-    namespace = params.get("target_namespace", "")
-    pull_secret = params.get("image_pull_secret", "")
+    if variables:
+        job["spec"]["template"]["spec"]["containers"][0]["env"] = variables
     if not namespace and (pull_secret or KUBECONFIG.is_file()):
         sys.exit("Supply target_namespace for a Waldorf launch.")
     target = {"target_namespace": namespace} if namespace else {"queue": params["queue"]}
@@ -112,9 +145,10 @@ def main():
             sources[kind].replace(path)
         (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
         metadata = {"point": options.point, **point, "seconds": params["seconds"], "endpoint": endpoint,
-                    "is_sweep": any(params.get(axis + "_values") for axis in AXES),
-                    "image": image, "job": name, **target, "model": params.get("model", ""),
-                    "tokenizer": params.get("tokenizer", "")}
+                    "is_sweep": "workload_points" in params or any(params.get(axis + "_values") for axis in AXES),
+                    "image": image, "job": name, **target, "model": model, "tokenizer": tokenizer}
+        if tokenizer_revision:
+            metadata["tokenizer_revision"] = tokenizer_revision
         (output_dir / "point.json").write_text(json.dumps(metadata) + "\n")
     print(json.dumps({"job": name, **target}))
 
