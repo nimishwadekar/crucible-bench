@@ -19,6 +19,7 @@ ARG NIXL_REF=v1.4.1
 # carries runtime libs only; the dev packages come from NVIDIA's apt repo already
 # configured in the image. $CUDA_VERSION is set by the base image (13.0.x).
 # cuda-nvml-dev: UCX's CUDA support requires nvml.h (GPU fabric discovery).
+# cuda-nvcc: nixl's build-wheel.sh runs nvcc and compiles CUDA backends.
 RUN set -eux; \
     v=$(echo "$CUDA_VERSION" | cut -d. -f1,2 | tr . -); \
     apt-get update --error-on=any; \
@@ -26,7 +27,7 @@ RUN set -eux; \
         git build-essential autoconf automake libtool cmake pkg-config \
         python3-dev python3-pip \
         libibverbs-dev libnuma-dev libnl-3-dev libnl-route-3-dev \
-        cuda-nvrtc-dev-$v cuda-cudart-dev-$v cuda-nvml-dev-$v; \
+        cuda-nvrtc-dev-$v cuda-cudart-dev-$v cuda-nvml-dev-$v cuda-nvcc-$v; \
     rm -rf /var/lib/apt/lists/*
 
 # 1. UCX from source -> /opt/ucx, using NIXL CI's own configure flags so the
@@ -57,21 +58,33 @@ RUN set -eux; \
     ldconfig; \
     rm -rf /tmp/ucx
 
-# 2. NIXL from source, linked against /opt/ucx, then force-reinstalled over the
-#    stock wheel. pip's uninstall removes the stock nixl package INCLUDING its
-#    bundled private UCX (nixl_*.libs/), so no stock transfer-stack files remain.
-#    The rebuilt wheel either vendors our UCX (same layout as the PyPI wheel) or
-#    links /opt/ucx; both are ours. tasks/verify.py proves which one loads.
+# 2. NIXL from source, linked against /opt/ucx, following nixl's own CI path
+#    (contrib/Dockerfile.manylinux + contrib/build-wheel.sh): meson setup with
+#    -Ducx_path, ninja install, then build-wheel.sh packages the wheel with
+#    auditwheel vendoring the UCX libs. The wheel is force-reinstalled over the
+#    stock one, which also removes the stock bundled UCX with it.
 RUN set -eux; \
     git init /tmp/nixl; \
     git -C /tmp/nixl remote add origin "$NIXL_REPO"; \
     git -C /tmp/nixl fetch --depth=1 origin "$NIXL_REF"; \
     git -C /tmp/nixl checkout --detach FETCH_HEAD; \
     cd /tmp/nixl; \
-    python3 -m pip install --no-cache-dir --upgrade pip build meson-python ninja pybind11; \
-    python3 -m build --wheel --no-isolation \
-        --config-settings=setup-args=-Ducx_path=/opt/ucx; \
-    python3 -m pip install --force-reinstall --no-deps dist/nixl*.whl; \
+    python3 -m pip install --no-cache-dir --upgrade pip uv meson meson-python pybind11 patchelf pyyaml 'setuptools>=80.9.0' auditwheel tomlkit; \
+    mkdir -p /workspace; \
+    meson setup build/ --prefix=/usr/local/nixl --buildtype=release \
+        -Ducx_path=/opt/ucx \
+        -Dcudapath_lib="/usr/local/cuda/lib64" \
+        -Dcudapath_inc="/usr/local/cuda/include" \
+        -Drelease_wheel=true \
+        -Dbuild_tests=false -Dbuild_examples=false; \
+    cd build && ninja && ninja install && cd ..; \
+    ./contrib/build-wheel.sh \
+        --python-version 3.12 \
+        --platform manylinux_2_28_x86_64 \
+        --ucx-plugins-dir /opt/ucx/lib/ucx \
+        --nixl-plugins-dir /usr/local/nixl/lib64/plugins \
+        --output-dir dist; \
+    python3 -m pip install --force-reinstall --no-deps dist/nixl_cu13*.whl; \
     rm -rf /tmp/nixl
 
 ENV LD_LIBRARY_PATH=/opt/ucx/lib:${LD_LIBRARY_PATH}
