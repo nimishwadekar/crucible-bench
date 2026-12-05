@@ -44,38 +44,22 @@ def run_pirate(job, queue, timeout, directory, sources):
             sys.exit(f"Kueue returned no {filename} for {name}. Collected files: {files}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    endpoint_source = parser.add_mutually_exclusive_group()
-    endpoint_source.add_argument("--endpoint-from", nargs=2, metavar=("TASK", "FIELD"),
-                                 help="use a dependency's emitted endpoint in a larger graph")
-    endpoint_source.add_argument("--deployment-from", metavar="TASK",
-                                 help="run the upstream GuideLLM image against a settled deployment")
-    parser.add_argument("--point", type=int, default=1, help="one-based sweep point")
-    options = parser.parse_args()
-    inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
-    params = inputs["params"]
-    if options.point < 1:
-        parser.error("--point must be positive")
-    point = next(islice(points(params), options.point - 1, None), None)
+def run_point(params, number, *, deployment=None, evidence=None, endpoint_override=None):
+    if number < 1:
+        raise ValueError("--point must be positive")
+    point = next(islice(points(params), number - 1, None), None)
     if point is None:
-        parser.error("--point exceeds the configured sweep")
+        raise ValueError("--point exceeds the configured sweep")
     model, tokenizer = params.get("model", ""), params.get("tokenizer", "")
     namespace = params.get("target_namespace", "")
     pull_secret = params.get("image_pull_secret", "")
     variables = []
     command = ["/opt/app-root/bin/python3", "/opt/benchmark.py"]
     tokenizer_revision = ""
-    if options.deployment_from:
-        task = options.deployment_from
-        result = inputs[task]
-        if result["status"] != "pass":
-            sys.exit(f"Serving deployment {task} did not pass")
-        deployed = result["output"]
-        endpoint, model = deployed["service"], deployed["model"]
-        if not namespace or namespace != deployed["namespace"]:
-            sys.exit("GuideLLM must run in the deployment's target namespace")
-        evidence = json.loads((Path("inputs") / task / "deployment.json").read_text())
+    if deployment is not None:
+        endpoint, model = deployment["service"], deployment["model"]
+        if not namespace or namespace != deployment["namespace"]:
+            raise ValueError("GuideLLM must run in the deployment's target namespace")
         tokenizer, tokenizer_revision = evidence["model"], evidence["modelRevision"]
         image = GUIDELLM_IMAGE
         command = ["/opt/app-root/bin/python3", "-c", BENCHMARK_SCRIPT.read_text()]
@@ -86,10 +70,9 @@ def main():
             }}})
     else:
         image = json.loads(Path("inputs/build/results/build.json").read_text())["image"]
-    if options.endpoint_from:
-        task, field = options.endpoint_from
-        endpoint = inputs[task][field]
-    elif not options.deployment_from:
+    if endpoint_override is not None:
+        endpoint = endpoint_override
+    elif deployment is None:
         endpoint = params["endpoint"]
     output_dir = Path("reports")
     requested = report_paths(output_dir, params)
@@ -128,7 +111,7 @@ def main():
     if not namespace and (pull_secret or KUBECONFIG.is_file()):
         sys.exit("Supply target_namespace for a Waldorf launch.")
     target = {"target_namespace": namespace} if namespace else {"queue": params["queue"]}
-    print(f"Point {options.point} {point}: submitting {name} to {namespace or params['queue']} using {image}",
+    print(f"Point {number} {point}: submitting {name} to {namespace or params['queue']} using {image}",
           file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=".") as temp, ExitStack() as job_lifetime:
         directory = Path(temp)
@@ -144,13 +127,37 @@ def main():
             path.parent.mkdir(parents=True, exist_ok=True)
             sources[kind].replace(path)
         (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
-        metadata = {"point": options.point, **point, "seconds": params["seconds"], "endpoint": endpoint,
+        metadata = {"point": number, **point, "seconds": params["seconds"], "endpoint": endpoint,
                     "is_sweep": "workload_points" in params or any(params.get(axis + "_values") for axis in AXES),
                     "image": image, "job": name, **target, "model": model, "tokenizer": tokenizer}
         if tokenizer_revision:
             metadata["tokenizer_revision"] = tokenizer_revision
         (output_dir / "point.json").write_text(json.dumps(metadata) + "\n")
-    print(json.dumps({"job": name, **target}))
+    return {"job": name, **target}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    endpoint_source = parser.add_mutually_exclusive_group()
+    endpoint_source.add_argument("--endpoint-from", nargs=2, metavar=("TASK", "FIELD"),
+                                 help="use a dependency's emitted endpoint in a larger graph")
+    endpoint_source.add_argument("--deployment-from", metavar="TASK",
+                                 help="run the upstream GuideLLM image against a settled deployment")
+    parser.add_argument("--point", type=int, default=1, help="one-based sweep point")
+    options = parser.parse_args()
+    inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
+    kwargs = {}
+    if options.deployment_from:
+        task = options.deployment_from
+        result = inputs[task]
+        if result["status"] != "pass":
+            sys.exit(f"Serving deployment {task} did not pass")
+        kwargs.update(deployment=result["output"],
+                      evidence=json.loads((Path("inputs") / task / "deployment.json").read_text()))
+    if options.endpoint_from:
+        task, field = options.endpoint_from
+        kwargs["endpoint_override"] = inputs[task][field]
+    print(json.dumps(run_point(inputs["params"], options.point, **kwargs)))
 
 
 if __name__ == "__main__":

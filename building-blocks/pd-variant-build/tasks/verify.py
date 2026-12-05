@@ -26,11 +26,11 @@ import sys
 # install check), which dlopens libplugin_UCX.so and libucp — only then
 # do they appear in /proc/self/maps.
 PROBE = r"""
-import json, re, subprocess, sys
+import ctypes, json, os, subprocess
 
 def probe():
     out = subprocess.run(["/usr/local/bin/ucx_info", "-v"], capture_output=True, text=True)
-    ucx_info = (out.stdout + out.stderr).strip()
+    ucx_info = next((line for line in out.stdout.splitlines() if "Library version:" in line), "")
     import nixl
     nixl_version = __import__("importlib.metadata", fromlist=["version"]).version("nixl-cu13")
     agent = nixl.nixl_agent("probe")   # instantiates the UCX backend
@@ -40,19 +40,27 @@ def probe():
             if "/libucp" in line and ".so" in line:
                 mapped = line.rsplit(" ", 1)[-1].strip()
                 break
-    # The loaded libucp's version: ucx_info reports the /usr/local install's
-    # version (the same install the plugin resolves against — the maps path
-    # above proves which one that is). Extract it from ucx_info's output.
     libucp_version = None
-    version_match = re.search(r"Library version:\s*(\d+\.\d+\.\d+)", ucx_info)
-    if version_match:
-        libucp_version = version_match.group(1)
+    if mapped:
+        library = ctypes.CDLL(mapped, mode=os.RTLD_NOLOAD)
+        version = library.ucp_get_version
+        version.argtypes = [ctypes.POINTER(ctypes.c_uint)] * 3
+        version.restype = None
+        parts = [ctypes.c_uint() for _ in range(3)]
+        version(*(ctypes.byref(part) for part in parts))
+        libucp_version = ".".join(str(part.value) for part in parts)
+    with open("/opt/pd-variant/BUILD_INFO.json") as source:
+        build_info = json.load(source)
+    # Buildit truncates long log lines. Keep the attestation compact and leave
+    # the full compiler flags and source metadata in the image's BUILD_INFO.
+    provenance = {key: build_info[key] for key in ("base_image", "ucx_commit", "nixl_commit") if key in build_info}
     print(json.dumps({
         "ucx_info": ucx_info,
         "nixl_version": nixl_version,
         "ucx_load_path": mapped,
         "libucp_version": libucp_version,
-    }))
+        "provenance": provenance,
+    }, separators=(",", ":")))
 
 probe()
 """
@@ -103,6 +111,9 @@ def main() -> None:
     if not lines:
         sys.exit(f"the probe printed no JSON; buildit run output: {output[-2000:]}")
     facts = json.loads(lines[-1])
+    for field in ("base_image", "ucx_commit", "nixl_commit"):
+        if field in built and facts["provenance"].get(field) != built[field]:
+            sys.exit(f"Verified image's {field} does not match the requested build")
 
     ucx_load_path = facts.get("ucx_load_path") or ""
     if not ucx_load_path:
@@ -111,9 +122,11 @@ def main() -> None:
     if not ours:
         sys.exit(f"libucp loaded from {ucx_load_path!r}, which is neither /usr/local nor the nixl package")
 
-    expected = re.search(r"v?(\d+\.\d+\.\d+)", ucx_ref)
+    expected = re.fullmatch(r"(?:refs/tags/)?v?(\d+\.\d+\.\d+)", ucx_ref)
     found = facts.get("libucp_version") or ""
-    if expected and found and expected.group(1) != found:
+    if not found:
+        sys.exit("Could not read the loaded UCX library's version")
+    if expected and expected.group(1) != found:
         sys.exit(f"loaded UCX {found} but the config built {expected.group(1)} (ref {ucx_ref})")
 
     record = {
@@ -121,7 +134,7 @@ def main() -> None:
         "ucx_ref": ucx_ref,
         "image": built["image"],
         "ucx_info": facts.get("ucx_info"),
-        "ucx_version": found or (expected.group(1) if expected else "unknown"),
+        "ucx_version": found,
         "nixl_version": facts.get("nixl_version"),
         "ucx_load_path": ucx_load_path,
     }
@@ -136,9 +149,21 @@ def main() -> None:
     (results / "verify.json").write_text(json.dumps(record, indent=2) + "\n")
     (results / "VERSIONS.md").write_text(versions_md)
     # The declared fixed paths: last writer's copy; per-instance files are the evidence.
-    Path("results/verify.json").write_text(json.dumps(record, indent=2) + "\n")
-    Path("results/VERSIONS.md").write_text(versions_md)
-    print(json.dumps({k: record[k] for k in ("config", "ucx_version", "nixl_version", "ucx_load_path")}))
+    if sys.argv[1:] == ["--comparison"]:
+        from variant_cache import cache_identity, registry
+
+        verified = {**built, **record, "cache": "built", "cache_tag": ""}
+        plan = json.loads(Path("inputs/plan_configs/experiment-plan.json").read_text())
+        try:
+            verified["cache_tag"] = registry().publish(plan["builds"][item], cache_identity(), verified)
+        except (KeyError, OSError, RuntimeError, ValueError) as error:
+            print(f"{item}: the verified image is available, but its cache tag could not be published: {error}",
+                  file=sys.stderr)
+        print(json.dumps(verified))
+    else:
+        Path("results/verify.json").write_text(json.dumps(record, indent=2) + "\n")
+        Path("results/VERSIONS.md").write_text(versions_md)
+        print(json.dumps({k: record[k] for k in ("config", "ucx_version", "nixl_version", "ucx_load_path")}))
 
 
 if __name__ == "__main__":

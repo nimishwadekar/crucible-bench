@@ -2,18 +2,22 @@ edition = 2
 
 [workspace]
 inject = [
+    "comparison",
+    "crucible.toml",
     "building-blocks/cross-cluster-llm-d-pd/deploy.py",
     "building-blocks/cross-cluster-llm-d-pd/preflight.py",
     "building-blocks/cross-cluster-llm-d-pd/probe.py",
     "building-blocks/guidellm-benchmark/image/benchmark.py",
     "building-blocks/guidellm-benchmark/tasks",
+    "building-blocks/pd-variant-build/image",
+    "building-blocks/pd-variant-build/tasks",
 ]
 
 [agent]
 backend = "openshell"
 harness = "claude"
 sandbox_image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
-goal = "Deploy llm-d prefill/decode inference on a target cluster and benchmark it with GuideLLM."
+goal = "Build and compare vLLM P/D transfer configurations on a target cluster."
 
 [agent.sandbox.discovery]
 image = "ghcr.io/neuralmagic/sandbox-triage-cc@sha256:36a11bb264a7268962eaf982986a631e7a2673848b468f8c8fd636c559770333"
@@ -21,6 +25,15 @@ secrets = []
 
 [dispatch]
 target = "pirate"
+
+[buildit]
+push_repo = "quay.io/rajjoshi/crucible-pd-bench"
+push_secret = "registry-push"
+
+[[secret]]
+name = "registry-push"
+kind = "registry_authfile"
+path = "/var/run/crucible-build/registry-push.json"
 
 [[secret]]
 name = "target-kubeconfig"

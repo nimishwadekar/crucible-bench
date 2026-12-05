@@ -27,6 +27,7 @@ def main() -> None:
         "ucx_info": ucx_info,
         "nixl_repo": os.environ.get("NIXL_REPO", "unknown"),
         "nixl_ref": os.environ.get("NIXL_REF", "unknown"),
+        "nixl_commit": os.environ.get("NIXL_COMMIT", ""),
         "nixl_version": __import__("importlib.metadata", fromlist=["version"]).version("nixl-cu13"),
         "build_flags": {
             "ucx_configure": "contrib/configure-release-mt, no gdrcopy (controlled comparison)",

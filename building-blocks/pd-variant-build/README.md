@@ -69,7 +69,9 @@ crux draft-launch "$PDV_DRAFT" --max-cost 1 --max-time 4h \
   --params "$(jq -cn '{ucx_refs: "v1.21.0,v1.22.0,v1.23.2", vllm_base_image: "docker.io/vllm/vllm-openai:v0.31.0"}')"
 ```
 
-Two variants build concurrently (the controller's build cap); a third queues. Each build is capped at one hour by buildit and 75 minutes by the task. Allow roughly 45–60 minutes per variant on the first run; the shared ccache makes rebuilds of unchanged layers much faster.
+The shared-workspace map runs builds one at a time. Each build is capped at one hour by Buildit and 75 minutes by the task. Allow roughly 45–60 minutes per variant on the first run.
+
+The [root comparison workflow](../../README.md#run-a-comparison) uses the same builder with NIXL and UCX refs resolved per experiment. It reuses an image for experiments with the same resolved source commits and applies each experiment's transfer environment during deployment.
 
 ## Static checks
 

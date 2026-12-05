@@ -1,8 +1,9 @@
-def deployment_tasks(ready_timeout_minutes, prefix = "", prerequisites = []):
+def deployment_preflight_tasks(prefix = "", prerequisites = []):
     inventory = command(
         name = "gather_cluster_info",
         run = "python3 " + prefix + "preflight.py inventory",
         depends_on = prerequisites,
+        join = "settled" if prerequisites else "all",
         timeout = "3m",
         emits = {"needs_discovery": "boolean"},
         emits_files = ["cluster-inventory.json"],
@@ -31,13 +32,17 @@ def deployment_tasks(ready_timeout_minutes, prefix = "", prerequisites = []):
         emits_files = ["deployment-config.json"],
     )
 
+    return [inventory, rdma_route, rdma, config_check]
+
+def deployment_tasks(ready_timeout_minutes, prefix = "", prerequisites = []):
+    preflight = deployment_preflight_tasks(prefix, prerequisites)
     deployment = command(
         name = "deploy_llm_d_pd",
         run = "python3 " + prefix + "deploy.py",
-        depends_on = [config_check],
+        depends_on = [preflight[-1]],
         timeout = "%dm" % (ready_timeout_minutes + 18),
         emits = ["release", "namespace", "model", "service", "llm_d_version"],
         emits_files = ["probe.log", "diagnostics.log", "deployment.json"],
     )
 
-    return [inventory, rdma_route, rdma, config_check, deployment]
+    return preflight + [deployment]

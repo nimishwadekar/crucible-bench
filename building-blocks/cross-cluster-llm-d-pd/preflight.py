@@ -20,6 +20,7 @@ DNS_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 NAME = r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?"
 RESOURCE = rf"[a-z0-9][a-z0-9.-]*/{NAME}"
 NETWORKS = {"tcp": {"tcp"}, "rdma": {"rc", "rc_mlx5", "rc_verbs", "dc", "dc_mlx5"}}
+ENGINE_IMAGE = r"(?:[a-z0-9]+(?:[.-][a-z0-9]+)+|localhost)(?::[0-9]+)?/[a-z0-9_./-]+(?::[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})"
 DEFAULT_TRANSPORT = "rdma"
 RDMA_BOOTSTRAP = {"ud", "ud_mlx5", "ud_verbs"}
 CUDA_TRANSPORTS = {"cuda_copy", "gdr_copy"}
@@ -154,16 +155,43 @@ def worker_environment(params, transport):
     return env
 
 
+def model_server_settings(params):
+    settings = json.loads(params.get("model_server", "{}"))
+    validators = {
+        "dtype": lambda value: isinstance(value, str) and value in ("auto", "bfloat16", "float16", "float32"),
+        "attention_backend": lambda value: isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]*", value),
+        "gpu_memory_utilization": lambda value: type(value) in (int, float) and 0 < value <= 1,
+    }
+    for key in ("max_num_batched_tokens", "cpu_cores", "memory_request_gib", "memory_limit_gib", "shm_gib"):
+        validators[key] = lambda value: type(value) is int and value > 0
+    for key in ("chunked_prefill", "prefix_caching", "enforce_eager"):
+        validators[key] = lambda value: type(value) is bool
+    if not isinstance(settings, dict):
+        raise ValueError("model_server must be a JSON object")
+    for key, value in settings.items():
+        if key not in validators or not validators[key](value):
+            raise ValueError(f"Invalid model_server setting: {key}")
+    if settings.get("memory_request_gib", 8) > settings.get("memory_limit_gib", 12):
+        raise ValueError("Model-server memory request must be at most its memory limit")
+    return settings
+
+
+def check_workload_context(workloads, max_model_len):
+    for number, point in enumerate(workloads, 1):
+        if point["isl"] + point["osl"] >= max_model_len:
+            raise ValueError(f"Workload point {number}: ISL + OSL must be below the {max_model_len}-token "
+                             "vLLM context limit to leave room for chat formatting")
+
+
 def check(params, cluster, rdma):
     release_version(params)
+    max_model_len = params.get("max_model_len", MAX_MODEL_LEN)
+    model_server = model_server_settings(params)
     managed = "workload_points" in params
     ownership = {}
     if managed:
         workloads = json.loads(Path("inputs/validate_workloads/workloads.json").read_text())
-        for number, point in enumerate(workloads, 1):
-            if point["isl"] + point["osl"] >= MAX_MODEL_LEN:
-                raise ValueError(f"Workload point {number}: ISL + OSL must be below the {MAX_MODEL_LEN}-token "
-                                 "vLLM context limit to leave room for chat formatting")
+        check_workload_context(workloads, max_model_len)
         attempt = uuid4().hex[:12]
         ownership = {"release": BENCH_RELEASE_PREFIX + attempt, "attempt": attempt}
     release = ownership.get("release") or params["release_name"]
@@ -191,10 +219,11 @@ def check(params, cluster, rdma):
     env = worker_environment(params, transport)
 
     token, auths = credentials()
-    image = params.get("vllm_image") or DEFAULT_ENGINE_IMAGE
-    if not re.fullmatch(r"(?:[a-z0-9]+(?:[.-][a-z0-9]+)+|localhost)(?::[0-9]+)?/[a-z0-9_./-]+(?::[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})", image):
+    comparison = "vllm_base_image" in params
+    image = params.get("vllm_base_image") or params.get("vllm_image") or DEFAULT_ENGINE_IMAGE
+    if not re.fullmatch(ENGINE_IMAGE, image):
         raise ValueError("vllm_image must be registry-qualified and include a tag or SHA-256 digest")
-    if auths and not registry_entries(auths, image):
+    if not comparison and auths and not registry_entries(auths, image):
         raise ValueError("Bind the Crucible registry authfile for the vLLM image registry as registry-auth")
 
     model = params.get("model") or DEFAULT_MODEL
@@ -210,6 +239,7 @@ def check(params, cluster, rdma):
     result = {
         **ownership,
         "model": model, "modelRevision": revision, "servedModelName": model, "engineImage": image,
+        "maxModelLen": max_model_len, "modelServer": model_server,
         "roles": roles, "nodeSelector": cluster["node_selector"], "separateNodes": separate_nodes, "kueueQueue": queue,
         "targetCluster": params.get("target_cluster", "").strip() or cluster.get("target_cluster", ""),
         "rdmaResource": resource, "rdmaResourceType": request.get("type"), "rdmaResourceQuantity": request.get("quantity"),
@@ -221,6 +251,26 @@ def check(params, cluster, rdma):
     Path("deployment-config.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Image and TP compatibility: {status}. Runtime verification will check P/D and {transport}.", file=sys.stderr)
     return {}
+
+
+def experiment_config(shared, image, environment):
+    if not re.fullmatch(ENGINE_IMAGE, image):
+        raise ValueError("Experiment image must be registry-qualified and include a tag or SHA-256 digest")
+    token, auths = credentials()
+    attempt = uuid4().hex[:12]
+    release = BENCH_RELEASE_PREFIX + attempt
+    pull_secret = bool(registry_entries(auths, image))
+    return {
+        **shared,
+        "release": release,
+        "attempt": attempt,
+        "engineImage": image,
+        "workerEnv": environment,
+        "hfSecret": f"{release}-hf" if token else "",
+        "pullSecret": f"{release}-registry" if pull_secret else "",
+        "managedPullSecret": pull_secret,
+        "compatibility": "unverified",
+    }
 
 
 def main():

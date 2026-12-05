@@ -33,35 +33,51 @@ def main() -> None:
         sys.exit("The managed Buildit socket is missing. Launch the pack on Pirate.")
 
     inputs = json.loads(Path(os.environ["CRUCIBLE_INPUTS_FILE"]).read_text())
-    params = inputs["params"]
     item = inputs["item"]
-    plan = inputs["plan_configs"]
-    config = plan["config_details"][item]
+    comparison = sys.argv[1:] == ["--comparison"]
+    block = Path(__file__).resolve().parents[1]
+    if comparison:
+        plan = json.loads(Path("inputs/plan_configs/experiment-plan.json").read_text())
+        config = plan["builds"][item]
+        build_args = {
+            "BASE_IMAGE": config["base_image"],
+            "UCX_REPO": config["ucx_repo"],
+            "UCX_REF_KIND": "commit",
+            "UCX_REF_NAME": config["ucx_ref"],
+            "UCX_COMMIT": config["ucx_commit"],
+            "NIXL_REPO": config["nixl_repo"],
+            "NIXL_REF": config["nixl_ref"],
+            "NIXL_COMMIT": config["nixl_commit"],
+        }
+    else:
+        plan = inputs["plan_configs"]
+        config = plan["config_details"][item]
+        build_args = {
+            "BASE_IMAGE": plan["base_image"],
+            "UCX_REPO": plan["ucx_repo"],
+            "UCX_REF_KIND": config["ucx_ref_kind"],
+            "UCX_REF_NAME": config["ucx_ref_name"],
+            "UCX_COMMIT": config["ucx_commit"],
+            "NIXL_REPO": plan["nixl_repo"],
+            "NIXL_REF": plan["nixl_ref"],
+        }
 
     # Instances share the workspace (buildit's context must live inside it),
     # so every write is namespaced under the config id.
     results = Path("results") / item
     results.mkdir(parents=True, exist_ok=True)
 
-    build_args = {
-        "BASE_IMAGE": plan["base_image"],
-        "UCX_REPO": params["ucx_repo"],
-        "UCX_REF_KIND": config["ucx_ref_kind"],
-        "UCX_REF_NAME": config["ucx_ref_name"],
-        "UCX_COMMIT": config["ucx_commit"],
-        "NIXL_REPO": plan["nixl_repo"],
-        "NIXL_REF": plan["nixl_ref"],
-    }
-
-    built = buildit("build", "-c", "image", "-f", "Dockerfile", "--timeout", "3600", "--ccache",
-                    *sum((["--build-arg", f"{k}={v}"] for k, v in build_args.items()), []))
+    flags = [flag for key, value in build_args.items() for flag in ("--build-arg", f"{key}={value}")]
+    built = buildit("build", "-c", str(block / "image"), "-f", "Dockerfile",
+                    "--timeout", "3600", "--ccache", *flags)
     if built.get("status") != "succeeded" or not built.get("build_id"):
         sys.exit(f"Buildit did not confirm a successful build: {built}")
     log_tail = str(built.get("log_tail") or "")
     (results / "buildit.log").write_text(log_tail + "\n")
     # The declared fixed path: instances share the workspace, so this is the
     # last writer's copy; the per-instance file above is the real evidence.
-    Path("results/buildit.log").write_text(log_tail + "\n")
+    if not comparison:
+        Path("results/buildit.log").write_text(log_tail + "\n")
 
     published = buildit("push", built["build_id"])
     image = published.get("image", "")
@@ -72,13 +88,16 @@ def main() -> None:
         "config": config["config"],
         "ucx_ref": config["ucx_ref"],
         "ucx_commit": config["ucx_commit"],
-        "nixl_ref": plan["nixl_ref"],
+        "nixl_ref": build_args["NIXL_REF"],
         "base_image": plan["base_image"],
         "build_id": built["build_id"],
         "image": image,
     }
+    if comparison:
+        record["nixl_commit"] = config["nixl_commit"]
     (results / "build.json").write_text(json.dumps(record, indent=2) + "\n")
-    Path("results/build.json").write_text(json.dumps(record, indent=2) + "\n")
+    if not comparison:
+        Path("results/build.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record))
 
 

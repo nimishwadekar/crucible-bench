@@ -287,6 +287,10 @@ def patch_workers(workers, account, sidecar_image, release, config):
         server, = [item for item in pod["containers"] if item["name"] == "modelserver"]
         worker_ports[role], = [item["containerPort"] for item in server["ports"] if item["name"] == "modelserver"]
         patch_modelserver(server, settings["tp"], config)
+        if shm_gib := config.get("modelServer", {}).get("shm_gib"):
+            mount, = [item for item in server["volumeMounts"] if item["mountPath"] == "/dev/shm"]
+            volume, = [item for item in pod["volumes"] if item["name"] == mount["name"]]
+            volume["emptyDir"].update(medium="Memory", sizeLimit=f"{shm_gib}Gi")
         pod.setdefault("volumes", []).append({"name": "workspace", "emptyDir": {}})
         if role == "decode":
             sidecar, = [item for item in pod["initContainers"] if item["name"] == "routing-proxy"]
@@ -317,9 +321,19 @@ def patch_modelserver(server, tp, config):
         raise ValueError("Upstream guide must use vLLM NixlConnector")
     kv["kv_load_failure_policy"] = "fail"
     args[kv_index] = json.dumps(kv, separators=(",", ":"))
+    settings = config.get("modelServer", {})
+    for key in ("dtype", "attention_backend", "max_num_batched_tokens", "gpu_memory_utilization"):
+        if key in settings:
+            args.append(f"--{key.replace('_', '-')}={settings[key]}")
+    for key in ("chunked_prefill", "prefix_caching"):
+        if key in settings:
+            prefix = "--enable-" if settings[key] else "--no-enable-"
+            args.append(prefix + key.replace("_", "-"))
+    if settings.get("enforce_eager", True):
+        args.append("--enforce-eager")
     server["args"] = [config["model"], *args, f"--tensor-parallel-size={tp}",
                       f"--revision={config['modelRevision']}", f"--served-model-name={config['servedModelName']}",
-                      f"--max-model-len={MAX_MODEL_LEN}", "--enforce-eager"]
+                      f"--max-model-len={config.get('maxModelLen', MAX_MODEL_LEN)}"]
     env = {entry["name"]: entry for entry in server.get("env", []) if entry["name"] != "HF_TOKEN"}
     nixl_port, = [item["containerPort"] for item in server["ports"] if item["name"] == "nixl"]
     values = {"HOME": "/workspace", "HF_HOME": "/workspace/huggingface",
@@ -332,9 +346,13 @@ def patch_modelserver(server, tp, config):
         }}}
     server["env"] = list(env.values())
     resources = server["resources"]
-    resources["requests"].update({"cpu": "2", "memory": "8Gi", "nvidia.com/gpu": str(tp)})
-    resources["limits"].update({"memory": "12Gi", "nvidia.com/gpu": str(tp)})
-    resources["limits"].pop("cpu", None)
+    resources["requests"].update({"cpu": str(settings.get("cpu_cores", 2)),
+                                  "memory": f"{settings.get('memory_request_gib', 8)}Gi", "nvidia.com/gpu": str(tp)})
+    resources["limits"].update({"memory": f"{settings.get('memory_limit_gib', 12)}Gi", "nvidia.com/gpu": str(tp)})
+    if "cpu_cores" in settings:
+        resources["limits"]["cpu"] = resources["requests"]["cpu"]
+    else:
+        resources["limits"].pop("cpu", None)
     security = server.setdefault("securityContext", {})
     security["allowPrivilegeEscalation"] = False
     security["capabilities"] = {"drop": ["ALL"]}
@@ -641,9 +659,10 @@ def rollback(kube, helm, release, marker, selector):
     owned = output(kube + ["get", "secrets", "-l", f"owner=helm,name={release},{marker}", "-o", "name"])
     if owned.strip():
         output(helm + ["uninstall", release, "--wait", "--cascade", "foreground", "--timeout", "120s"], timeout=135)
-        leftover = output(kube + ["get", "pods", "-l", f"{selector},{ROLE_LABEL}", "-o", "name"])
-        if leftover.strip():
-            raise RuntimeError(f"Workers are still present after uninstalling {release}")
+    leftover = output(kube + ["get", "pods", "-l", f"{selector},{ROLE_LABEL}", "-o", "name"])
+    if leftover.strip():
+        raise RuntimeError(f"Workers are still present for {release}")
+    if owned.strip():
         progress(f"Removed Helm release {release}")
     return bool(owned.strip())
 

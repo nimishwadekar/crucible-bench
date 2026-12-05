@@ -8,12 +8,14 @@
 ARG BASE_IMAGE=docker.io/vllm/vllm-openai:v0.31.0
 FROM ${BASE_IMAGE}
 
+ARG BASE_IMAGE
 ARG UCX_REPO=https://github.com/openucx/ucx.git
 ARG UCX_REF_KIND=tag
 ARG UCX_REF_NAME
 ARG UCX_COMMIT
 ARG NIXL_REPO=https://github.com/ai-dynamo/nixl.git
 ARG NIXL_REF=v1.4.1
+ARG NIXL_COMMIT
 
 # Build toolchain and CUDA dev headers. The runtime base (nvidia/cuda base-ubuntu)
 # carries runtime libs only; the dev packages come from NVIDIA's apt repo already
@@ -75,8 +77,9 @@ ENV MAX_JOBS=4 CMAKE_BUILD_PARALLEL_LEVEL=4
 RUN set -eux; \
     git init /tmp/nixl; \
     git -C /tmp/nixl remote add origin "$NIXL_REPO"; \
-    git -C /tmp/nixl fetch --depth=1 origin "$NIXL_REF"; \
+    git -C /tmp/nixl fetch --depth=1 origin "${NIXL_COMMIT:-$NIXL_REF}"; \
     git -C /tmp/nixl checkout --detach FETCH_HEAD; \
+    if [ -n "$NIXL_COMMIT" ]; then test "$(git -C /tmp/nixl rev-parse HEAD)" = "$NIXL_COMMIT"; fi; \
     cd /tmp/nixl; \
     python3 -m pip install --no-cache-dir --upgrade pip uv meson meson-python pybind11 patchelf pyyaml 'setuptools>=80.9.0' tomlkit; \
     mkdir -p /workspace; \

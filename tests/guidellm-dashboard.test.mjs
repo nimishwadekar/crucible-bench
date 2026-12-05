@@ -87,3 +87,26 @@ test("root plot keeps repeat measurements and excludes failed points", () => {
   assert.deepEqual(plot.series[0].points, [[1, 500], [4, 1900], [4, 1910]]);
   assert.match(sweepView({ files, params: { y: "requests_per_second" } }).body.note.detail, /absent/);
 });
+
+test("comparison plots one series per experiment for the selected fixed workload", () => {
+  const base = [workload(1, 256, 1, 300, 20), workload(2, 256, 4, 900, 30),
+    workload(3, 1024, 1, 1200, 60), workload(4, 1024, 4, 3100, 70)];
+  const points = [
+    ...base.map(point => ({ ...point, experiment: "stock" })),
+    ...base.map(point => ({ ...point, experiment: "rebuilt", status: point.point === 4 ? "failed" : "passed" })),
+  ];
+  const experiments = [{ name: "stock", status: "passed" }, { name: "rebuilt", status: "partial" }];
+  const files = [{ task: "verify", path: inputs[0], text: JSON.stringify({ points, experiments }) }];
+  const view = sweepView({ files, params: { workload: "ISL 1024 · OSL 64" } });
+  assert.deepEqual(view.controls.map(c => c.select.value), ["mc", "tokens_per_second", "ISL 1024 · OSL 64"]);
+  const body = view.body.stack.children;
+  assert.deepEqual(body[0].plot.series, [
+    { label: "stock", points: [[1, 1200], [4, 3100]] },
+    { label: "rebuilt", points: [[1, 1200]] },
+  ]);
+  assert.equal(body.length, 3);
+  const panels = tabs(body);
+  assert.deepEqual(Object.keys(panels), ["Measurements", "Experiments"]);
+  assert.equal(panels.Measurements.table.rows[0].cells[0].text, "stock");
+  assert.equal(panels.Experiments.table.rows[1].cells[1].text, "partial");
+});
