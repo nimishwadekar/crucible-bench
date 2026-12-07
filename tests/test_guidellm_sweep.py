@@ -36,11 +36,12 @@ class SweepTest(unittest.TestCase):
                 next(points({**self.params, "mc_values": ["1", bad]}))
 
     def test_explicit_workloads_keep_order_without_cross_product(self):
-        self.assertEqual(list(points({"workload_points": ["512:32:8", "256:16:1", "512:32:8"]})), [
-            {"isl": 512, "osl": 32, "mc": 8}, {"isl": 256, "osl": 16, "mc": 1}, {"isl": 512, "osl": 32, "mc": 8},
+        self.assertEqual(list(points({"workload_points": ["512:32:8", "256:16:1:180", "512:32:8"]})), [
+            {"isl": 512, "osl": 32, "mc": 8}, {"isl": 256, "osl": 16, "mc": 1, "seconds": 180}, {"isl": 512, "osl": 32, "mc": 8},
         ])
-        with self.assertRaisesRegex(ValueError, "Workload point 2"):
-            next(points({"workload_points": ["512:32:8", "1:1:0"]}))
+        for bad in ("1:1:0", "1:1:1:0"):
+            with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "Workload point 2"):
+                next(points({"workload_points": ["512:32:8", bad]}))
 
     def test_bundle_retains_each_repetition_and_rejects_a_bad_second_point(self):
         self.params.update(mc_values=["4", "4"], csv_output="raw/summary.csv", html_output="view/index.html")

@@ -40,12 +40,13 @@ function sweepGroups(points, axis) {
 }
 
 function table(groups, metric, pointTasks, comparison) {
-  const columns = ["ISL", "OSL", "MC", metric.label, "Report"]
-    .map((title, i) => ({ id: `column-${i}`, title, kind: i < 4 ? "number" : "text" }));
+  const showDuration = comparison && groups.every(([, group]) => group.every(({ point }) => Number.isSafeInteger(point.seconds)));
+  const columns = ["ISL", "OSL", "MC", ...(showDuration ? ["Duration (s)"] : []), metric.label, "Report"]
+    .map((title, i, names) => ({ id: `column-${i}`, title, kind: i < names.length - 1 ? "number" : "text" }));
   if (comparison) columns.unshift({ id: "experiment", title: "Experiment", kind: "text" });
   const rows = groups.flatMap(([, group]) => group.map(({ point, benchmark, metrics }) => {
     const task = point.point === 1 ? "bench" : `bench_${point.point}`;
-    const values = [point.isl, point.osl, point.mc, metrics[metric.value]];
+    const values = [point.isl, point.osl, point.mc, ...(showDuration ? [point.seconds] : []), metrics[metric.value]];
     return {
       id: `${point.experiment ?? ""}-${point.point}-${benchmark}`,
       cells: [
@@ -73,7 +74,8 @@ function experimentsTable(experiments) {
     cells: [
       { text: experiment.name },
       { text: experiment.status.replaceAll("_", " ") },
-      { text: experiment.reason ?? experiment.image ?? "" },
+      { text: [experiment.redeployed ? `Redeployed after OOM · ${experiment.memory_limit_gib} GiB host-memory limit` : null,
+        experiment.reason ?? experiment.image].filter(Boolean).join(" · ") },
     ],
   }));
   return { table: { id: "experiments", columns, rows } };

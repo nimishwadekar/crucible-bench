@@ -25,10 +25,19 @@ def add_files(archive, prefix, files):
 def collect_point(archive, prefix, directory, number, workload, seconds, experiment):
     reports = report_paths(directory / "reports", {})
     reports["json"] = directory / "reports/benchmarks.json"
-    settings = {"point": number, **workload, "seconds": seconds}
+    settings = {"point": number, "seconds": seconds, **workload}
     record = {**settings, "experiment": experiment["name"], "status": "failed", "counts": {}}
+    retry = directory / "recovery.json"
+    if retry.is_file():
+        recovery = load_json(retry)
+        record.update(attempt=recovery["attempt"], requested_seconds=settings["seconds"], seconds=recovery["seconds"])
+        settings["seconds"] = recovery["seconds"]
     record["files"] = add_files(archive, prefix, {**reports, "point": directory / "reports/point.json",
-                                                 "error": directory / "error.json"})
+                                                 "error": directory / "error.json",
+                                                 "job": directory / "benchmark-job.json",
+                                                 "worker_terminations": directory / "worker-terminations.txt",
+                                                 "worker_watch_log": directory / "worker-watch.log",
+                                                 "recovery": retry, "recovery_wait": directory / "recovery-wait.json"})
     measurements = []
     try:
         if (directory / "error.json").is_file():
@@ -49,8 +58,21 @@ def collect_point(archive, prefix, directory, number, workload, seconds, experim
         record["status"] = "passed"
     except (KeyError, OSError, TypeError, ValueError) as error:
         record["reason"] = str(error)
-    preview = {key: record[key] for key in ("point", "isl", "osl", "mc", "experiment", "status", "counts")}
+    preview = {key: record[key] for key in ("point", "isl", "osl", "mc", "seconds", "experiment", "status", "counts")}
     return record, {**preview, "measurements": measurements}
+
+
+def archive_previous_experiments(archive, prefix, attempts):
+    history = []
+    for directory in attempts:
+        index = directory / "experiment.json"
+        state = load_json(index) if index.is_file() else {"status": "interrupted"}
+        location = f"{prefix}/recovery/{directory.name}"
+        for file in sorted(directory.rglob("*")):
+            if file.is_file():
+                archive.write(file, f"{location}/{file.relative_to(directory).as_posix()}")
+        history.append({**state, "path": location})
+    return history
 
 
 def export_report(plan, seconds, export):
@@ -81,10 +103,18 @@ def export_report(plan, seconds, export):
                     "deployment-config.json", "deployment.json", "probe.log", "diagnostics.log", "cleanup.json",
                 )})
                 record = {**case, **state, "files": files, "points": []}
+                if len(attempts) > 1:
+                    record["previous_attempts"] = archive_previous_experiments(archive, prefix, attempts[:-1])
                 for number, workload in enumerate(plan["workloads"], 1):
                     point_dir = f"points/{number:04d}"
                     point, preview = collect_point(archive, f"{prefix}/{point_dir}", directory / point_dir,
                                                    number, workload, seconds, record)
+                    prior_points = sorted((directory / "points").glob(f"{number:04d}-attempt-*"))
+                    if prior_points:
+                        point["previous_attempts"] = [
+                            collect_point(archive, f"{prefix}/points/{prior.name}", prior,
+                                          number, workload, seconds, record)[0] for prior in prior_points
+                        ]
                     record["points"].append(point)
                     rows.append(preview)
                     failed_points += point["status"] == "failed"
@@ -106,7 +136,8 @@ def export_report(plan, seconds, export):
             archive.writestr("sweep.json", index)
         (staged / "sweep.json").write_text(index)
         dashboard = {"points": rows, "experiments": [
-            {key: case[key] for key in ("name", "status", "image", "reason") if key in case}
+            {**{key: case[key] for key in ("name", "status", "image", "reason", "memory_limit_gib") if key in case},
+             "redeployed": any(attempt["status"] == "oom" for attempt in case.get("previous_attempts", []))}
             for case in experiments
         ]}
         (staged / "dashboard.json").write_text(json.dumps(dashboard, separators=(",", ":")))

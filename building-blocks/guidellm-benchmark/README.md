@@ -6,7 +6,9 @@ The image includes the benchmark runner at `/opt/benchmark.py` and each Python m
 
 ## Wire the benchmark into the parent workflow
 
-The [root workflow](../../README.md#deploy-and-benchmark-one-vllm-image) connects this benchmark runner to the llm-d deployment, uses the upstream GuideLLM image directly, and [plots its ordered ISL and MC sweeps](../../README.md#plot-the-sweep-in-crucible). Use the instructions below to embed the Buildit-backed benchmark in another playbook.
+The root comparison workflow connects this runner to the llm-d deployment for each experiment, uses the official GuideLLM image directly, and plots the ordered ISL and MC sweeps. [Run a comparison](../../README.md#run-a-comparison) · [Plot the sweep in Crucible](../../README.md#plot-the-sweep-in-crucible)
+
+Use the instructions below to embed the Buildit-backed benchmark in another playbook.
 
 Use the same `target_namespace` parameter and `target-kubeconfig` secret binding as the llm-d deployment. Inject the benchmark's `image/` and `tasks/` directories into the parent workspace. Copy the benchmark parameters, `build`, `benchmark_tasks` and `verify` definitions from [workflow.star](workflow.star). Keep their task names because downstream tasks read the artifacts staged under those names.
 

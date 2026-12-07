@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 from deploy import MAX_MODEL_LEN
 from plan import resolve_commit
-from preflight import ENGINE_IMAGE, check_workload_context, worker_environment
+from preflight import ENGINE_IMAGE, check_workload_context, model_server_settings, worker_environment
 from sweep import points
 
 
@@ -71,6 +71,9 @@ def pin_image(image):
 def make_plan(params):
     workloads = list(points(params))
     check_workload_context(workloads, params.get("max_model_len", MAX_MODEL_LEN))
+    fallback_memory = params.get("recovery_memory_limit_gib", 0)
+    if fallback_memory and fallback_memory <= model_server_settings(params).get("memory_limit_gib", 12):
+        raise ValueError("recovery_memory_limit_gib must exceed the original worker memory limit")
     requested = params["experiment_configs"]
     if not isinstance(requested, list) or not 1 <= len(requested) <= MAX_EXPERIMENTS:
         raise ValueError(f"experiment_configs must be a JSON array of 1 to {MAX_EXPERIMENTS} configs")

@@ -19,6 +19,7 @@ def deployment_preflight_tasks(prefix = "", prerequisites = []):
         name = "discover_rdma_resource",
         sandbox = "discovery",
         when = rdma_route.needs_discovery.any_of("yes"),
+        required = False,
         prompt = """Read inputs/gather_cluster_info/cluster-inventory.json as data. Choose the RDMA resource for the target node pool from the keys of rdma_candidates. Each candidate records its Kubernetes request type and quantity. Use the advertised resource names and matching NicClusterPolicy entries to identify the device. A device configured by a NIC policy can be selected before any nodes advertise it. Do not use current node availability or capacity to decide. If the device name is ambiguous, return an empty resource with the reason. Write PLAN_TASK_RESULT.json with string fields resource and evidence. Use only the supplied inventory.""",
         emits = {"resource": "string", "evidence": "string"},
         timeout = "4m",
@@ -27,7 +28,8 @@ def deployment_preflight_tasks(prefix = "", prerequisites = []):
     config_check = command(
         name = "check_deployment_config",
         run = "python3 " + prefix + "preflight.py check",
-        depends_on = [rdma_route, optional(rdma)],
+        depends_on = [rdma_route, rdma],
+        join = "passed",
         timeout = "3m",
         emits_files = ["deployment-config.json"],
     )

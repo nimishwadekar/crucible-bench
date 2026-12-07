@@ -92,8 +92,9 @@ test("comparison plots one series per experiment for the selected fixed workload
   const base = [workload(1, 256, 1, 300, 20), workload(2, 256, 4, 900, 30),
     workload(3, 1024, 1, 1200, 60), workload(4, 1024, 4, 3100, 70)];
   const points = [
-    ...base.map(point => ({ ...point, experiment: "stock" })),
-    ...base.map(point => ({ ...point, experiment: "rebuilt", status: point.point === 4 ? "failed" : "passed" })),
+    ...base.map(point => ({ ...point, experiment: "stock", seconds: point.point === 4 ? 180 : 60 })),
+    ...base.map(point => ({ ...point, experiment: "rebuilt", seconds: point.point === 4 ? 180 : 60,
+      status: point.point === 4 ? "failed" : "passed" })),
   ];
   const experiments = [{ name: "stock", status: "passed" }, { name: "rebuilt", status: "partial" }];
   const files = [{ task: "verify", path: inputs[0], text: JSON.stringify({ points, experiments }) }];
@@ -108,5 +109,7 @@ test("comparison plots one series per experiment for the selected fixed workload
   const panels = tabs(body);
   assert.deepEqual(Object.keys(panels), ["Measurements", "Experiments"]);
   assert.equal(panels.Measurements.table.rows[0].cells[0].text, "stock");
+  const durationColumn = panels.Measurements.table.columns.findIndex(column => column.title === "Duration (s)");
+  assert.deepEqual(panels.Measurements.table.rows.map(row => row.cells[durationColumn].value), [60, 180, 60]);
   assert.equal(panels.Experiments.table.rows[1].cells[1].text, "partial");
 });

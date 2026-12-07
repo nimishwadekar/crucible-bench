@@ -50,9 +50,12 @@ params = {
     "workload_points": {
         "type": "list<string>",
         "default": ["256:128:1"],
-        "doc": "Ordered workload points in ISL:OSL:MC format. For example, 256:128:1 and 1024:128:4 run two points. ISL and OSL are token counts. MC is the number of concurrent request streams.",
+        "doc": "Ordered workload points in ISL:OSL:MC format. An optional fourth value overrides the duration in seconds for that point across all experiments, for example 32768:128:32:180. ISL and OSL are token counts. MC is the number of concurrent request streams.",
     },
-    "seconds": {"type": "int", "min": 1, "default": 60, "doc": "GuideLLM measurement duration in seconds for each workload point."},
+    "seconds": {"type": "int", "min": 1, "default": 60, "doc": "GuideLLM measurement duration when the workload point does not specify its own duration."},
+    "point_retries": {"type": "int", "min": 0, "max": 2, "default": 1, "doc": "Retries for a failed benchmark job or a measurement with zero completed requests. The workflow waits for the workers and router before retrying."},
+    "recovery_seconds": {"type": "int", "min": 0, "default": 0, "doc": "Optional longer duration for retrying when all requests were incomplete at the cutoff. Zero keeps the original duration."},
+    "recovery_memory_limit_gib": {"type": "int", "min": 0, "default": 0, "doc": "Optional host-memory limit for a single experiment redeployment after a confirmed model-server OOM kill. Zero disables redeployment. The limit must exceed the original worker memory limit."},
 }
 
 load("building-blocks/cross-cluster-llm-d-pd/deployment.star", "deployment_preflight_tasks")

@@ -18,12 +18,12 @@ def points(params):
             raise ValueError("Supply at least one workload point in ISL:OSL:MC format")
         workloads = []
         for number, value in enumerate(values, 1):
-            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+", value.strip()):
-                raise ValueError(f"Workload point {number} must be ISL:OSL:MC with positive integers")
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+(?::[0-9]+)?", value.strip()):
+                raise ValueError(f"Workload point {number} must be ISL:OSL:MC[:SECONDS] with positive integers")
             counts = tuple(map(int, value.split(":")))
             if min(counts) < 1:
-                raise ValueError(f"Workload point {number} must use positive ISL, OSL, and MC")
-            workloads.append(dict(zip(AXES, counts)))
+                raise ValueError(f"Workload point {number} must use positive ISL, OSL, MC, and duration values")
+            workloads.append(dict(zip((*AXES, "seconds"), counts)))
         yield from workloads
         return
 

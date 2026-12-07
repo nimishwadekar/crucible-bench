@@ -4,7 +4,7 @@ Crucible Bench compares KV transfer configurations for disaggregated prefill and
 
 ## Run a comparison
 
-The root pack runs on Pirate. For cache misses, Buildit rebuilds NIXL against the requested UCX source, publishes the image to `quay.io/rajjoshi/crucible-pd-bench`, and probes which UCX the NIXL backend loads. A shared-workspace Crucible map runs one configuration at a time in launch order. Each instance deploys the verified image digest, probes P/D transfers, runs GuideLLM against the verified router, and removes the release before the next instance starts. The GuideLLM jobs use the official v0.8.1 image and the same tokenizer revision as the deployment. Common reporting steps combine the results after the map settles. [Workflow](workflow.star)
+Use the repository root as the Crucible pack. The workflow runs on Pirate and deploys llm-d and GuideLLM Jobs into the namespace selected by the target kubeconfig. For cache misses, Buildit rebuilds NIXL against the requested UCX source, publishes the image to `quay.io/rajjoshi/crucible-pd-bench`, and probes which UCX the NIXL backend loads. A shared-workspace Crucible map runs one configuration at a time in launch order. Each instance deploys the verified image digest, probes P/D transfers, runs GuideLLM against the verified router, and removes the release before the next instance starts. The GuideLLM Jobs use the official v0.8.1 image and the same tokenizer revision as the deployment. Common reporting steps combine the results after the map settles. [Workflow](workflow.star)
 
 ### Launch inputs
 
@@ -16,8 +16,11 @@ The root pack runs on Pirate. For cache misses, Buildit rebuilds NIXL against th
 | Target and P/D deployment config | Shared cluster and namespace, model and revision, llm-d version, replica counts and TP degrees, placement, queue, readiness timeout, and transport. [Deployment building block](building-blocks/cross-cluster-llm-d-pd/README.md) |
 | `max_model_len` | Shared vLLM context window in tokens. The default is 4,096. Leave room for chat formatting beyond the largest ISL plus OSL. |
 | `model_server` | Optional JSON object of engine and pod settings shared by every configuration. It can set model dtype, attention backend, batching, cache behavior, CPU and memory, and `/dev/shm` size. The launch form lists the supported keys. |
-| `workload_points` | An ordered list of `ISL:OSL:MC` strings. Each entry runs once, including repeated entries. ISL and OSL are token counts. MC is the number of concurrent request streams. The default is `256:128:1`. |
-| `seconds` | GuideLLM measurement duration per point. The default is 60 seconds. |
+| `workload_points` | An ordered list of `ISL:OSL:MC` strings. Append seconds to give a point a longer measurement window across every experiment, such as `32768:128:32:180`. Each entry runs once, including repeated entries. The default is `256:128:1`. |
+| `seconds` | GuideLLM measurement duration for points without an explicit duration. The default is 60 seconds. |
+| `point_retries` | Number of retries after a failed GuideLLM job or a point with zero completed requests. The default is 1 and the maximum is 2. |
+| `recovery_seconds` | Optional longer window for retrying a point whose requests were all incomplete at cutoff. A value of zero uses the original duration. |
+| `recovery_memory_limit_gib` | Optional higher host-memory limit for one redeployment of a configuration after an observed model-server OOM kill. A value of zero disables this recovery. |
 
 Each experiment requires a unique lowercase `name`. Omit both source refs to use the stock image. Specifying either ref selects a source-built transfer stack, using NIXL `v1.4.1` or UCX `v1.22.0` for an omitted ref. An optional `kv_transfer_env` object of string values applies to both worker roles. Experiments that resolve to the same source commits share an image. A stock-only run uses `[{"name":"stock"}]`.
 
@@ -33,7 +36,7 @@ The lookup reads only the tagged OCI index and its image manifest. A hit supplie
 | --- | --- |
 | `registry-push` | `registry_authfile` with write access to `quay.io/rajjoshi/crucible-pd-bench`. Buildit uses it to publish variants. |
 | `registry-auth` | `registry_authfile` with read access to the serving image repository. The workflow creates a pull secret in the target namespace with credentials for the selected image registry. |
-| `target-kubeconfig` | Kubeconfig for the target namespace. The identity also needs `get` and `create` on `pods/exec` to retrieve GuideLLM reports. |
+| `target-kubeconfig` | Kubeconfig for the target namespace. The deployment identity also needs `get` and `create` on `pods/exec` to retrieve GuideLLM reports, and `deletecollection` on `jobs.batch` for ownership-checked cleanup after a failed point. |
 | `hf-token` | Opaque Hugging Face read token for model and tokenizer access. |
 
 For a stock-only run with public images, bind `{"auths":{}}` in both registry slots. Target nodes need access to pull the official GuideLLM image from GHCR. Keep the target kubeconfig valid through builds, benchmark runs, and cleanup. A cold source build can take about an hour, and the full UCX toggle comparison took about 97 minutes. For a run that exceeds the Waldorf OIDC token lifetime, bind a temporary namespace-scoped credential that covers the run cap and teardown, then revoke it after cleanup.
@@ -56,7 +59,11 @@ crux draft-launch "$BENCH_DRAFT" --dispatch-target pirate --max-cost 1 --max-tim
       workload_points: "256:64:1,1024:64:1,2048:64:1,1024:64:4,1024:64:8", seconds: "20"}')"
 ```
 
-The workflow checks that ISL + OSL stays below `max_model_len` before starting builds. A failed point leaves later points runnable. A failed build or deployment leaves later experiments runnable once cleanup is confirmed. If cleanup is uncertain, the workflow stops launching releases and the epilogue retries cleanup. The report preserves successful measurements and records failed or skipped points. A point passes when its reports are readable and include at least one successful request. Check the errored and incomplete request counts alongside the performance metrics. If cleanup still fails, use the release names from the cleanup report with the [Helm uninstall command](building-blocks/cross-cluster-llm-d-pd/README.md#use-or-remove-the-retained-deployment).
+### Recovery and reports
+
+The workflow checks that ISL + OSL stays below `max_model_len` before starting builds. On a failed point it captures diagnostics, confirms the old GuideLLM Job is gone, then waits for the workers and router before retrying. Later points can run after retries are exhausted if the deployment recovered. When the workflow observes a model-server OOM kill and a higher recovery limit is configured, it removes the old release, deploys a fresh release, verifies remote KV transfer, and repeats that configuration's sweep. Later experiments can run once cleanup succeeds, including after a deployment readiness timeout. If cleanup is uncertain, the workflow stops launching releases and the epilogue retries cleanup. Use the release names from the cleanup report if manual removal is needed. [Helm uninstall command](building-blocks/cross-cluster-llm-d-pd/README.md#use-or-remove-the-retained-deployment)
+
+The report preserves the prior attempts and their settings. Final totals use the retained measurement for each point. A point passes when its reports are readable and include at least one successful request. Request errors from a completed measurement stay visible. When recovery changes the duration or the host-memory limit, use the reported settings when interpreting the comparison.
 
 | Run artifact | Contents |
 | --- | --- |
@@ -66,7 +73,7 @@ The workflow checks that ISL + OSL stays below `max_model_len` before starting b
 | `verify/exports/dashboard.json` | Metrics and experiment statuses for the Crucible desktop Report pane. |
 | `tear_down_deployment/cleanup.json` | Final cleanup status for each Helm release. |
 
-Find the artifacts in the run's **Files** pane or download the complete bundle with `crux run-file "$RUN_ID" verify/exports/sweep.zip --out sweep.zip`.
+Find the artifacts in the run's **Files** pane or download the complete bundle with `crux run-file "$RUN_ID" verify/exports/sweep.zip --out sweep.zip`. Crucible captures the result files separately from its replay bundle. The 60-point memory rerun published its report and raw archive even though the replay bundle exceeded the controller's 64 MiB limit.
 
 ### Plot the sweep in Crucible
 
@@ -110,6 +117,26 @@ crux draft-launch "$BENCH_DRAFT" --dispatch-target pirate --max-cost 1 --max-tim
 
 Pipeline on increased total token throughput at all 29 points with zero request errors. At ISL 8,192 and MC 4, throughput rose from 8,215 to 24,784 tokens/s. At ISL 32,768 and MC 32, pipeline on completed 23 requests and recorded 417 errors, mostly HTTP 502 and 503. Pipeline off completed 3 requests, with 32 incomplete and zero errors. The run artifacts include all per-request results. The run ID is `playbook_crucible-pd-bench_01a24330-2695-74d1-9ab7-b7edd6bda07f-1796423558`.
 
+#### Cached UCX 1.21 and UCX 1.22 with the pipeline enabled
+
+The follow-up Waldorf run used the same model, TCP transport, and 30-point grid. To reproduce it, use the preceding launch parameters with these changes.
+
+| Input | Value |
+| --- | --- |
+| `experiment_configs` | `[{"name":"ucx-121","nixl_ref":"v1.4.1","ucx_ref":"v1.21.0"},{"name":"ucx-122-pipeline-on","nixl_ref":"v1.4.1","ucx_ref":"v1.22.0","kv_transfer_env":{"UCX_RMA_PPLN_ENABLE":"y"}}]` |
+| `model_server` | Set `memory_limit_gib` to `320` for both cases. The decode worker was OOM-killed at 64 GiB and again at 192 GiB during isolated concurrency-32 checks. |
+| `workload_points` | Replace the final entry with `32768:128:32:180`. The earlier 60-second UCX 1.21 run completed zero requests at this point. |
+
+The workflow reused both verified images from Quay. All 60 points passed with 19,099 successful requests, 622 incomplete, and zero errors. At the heaviest point, UCX 1.21 completed one request and UCX 1.22 with the pipeline enabled completed 146. Both releases were removed and the Crucible Report data was published. The run ID is `playbook_crucible-pd-bench_01a24df4-2df5-748a-944c-42567a1a981e-1796604179`.
+
+#### Three times the host memory and automatic recovery
+
+The memory rerun used the same cached variants, TCP transport, workload durations, and H200 node placement for each worker role. To reproduce it, use the cached-variant settings above with `model_server.memory_request_gib` set to `48` and `model_server.memory_limit_gib` set to `960`. Keep `cpu_cores` at `8` and `shm_gib` at `64`. The run used `ready_timeout_minutes=45`, `point_retries=1`, and `recovery_memory_limit_gib=1280`. Both variants finished at 960 GiB. All 60 points passed with 19,418 successful requests, 614 incomplete, and zero request errors across the retained measurements. Both Helm releases were removed. The run ID is `playbook_crucible-pd-bench_01a24f3e-6f13-74be-b4ce-3aea4acdc2ad-1796625822`.
+
+Across the six pipeline-on points with ISL at least 8,192 and MC at least 8, the median relative change was 2.1% higher total token throughput and 2.6% lower mean time to first token. At ISL 32,768 and MC 32, throughput rose from 26,710 to 27,442 tokens/s and mean time to first token fell from 34.18 to 33.47 seconds. Pipeline-on decode peaked at 66.7 GiB in the 960 GiB sweep and 64.4 GiB in the previous sweep. The earlier 320 GiB cap left substantial headroom during the sweep.
+
+At ISL 512 and MC 16, GuideLLM hit a read timeout. The workflow confirmed Job cleanup, waited for the deployment, and passed the point on its second attempt. In a separate pipeline-on run of `32768:128:32:180`, a 64 GiB limit triggered a model-server OOM kill. The workflow removed the failed release, redeployed with a 960 GiB limit, and completed 117 requests with zero request errors. Both releases were removed. The recovery run ID is `playbook_crucible-pd-bench_01a24f9c-e7e8-70a0-85c5-87e4f9585314-1796632012`.
+
 #### RDMA and image build trials
 
 The comparison passed a live Waldorf trial with stock vLLM v0.31.0 and the same image rebuilt with NIXL v1.4.1 and UCX v1.22.0. Both used llm-d v1.0.0, `Qwen/Qwen3-0.6B`, one prefill and one decode at TP=1, and RDMA using `rdma/ib`. The run passed all six GuideLLM workload points across the two images, captured both ISL and MC comparison series, and removed both Helm releases.
@@ -118,7 +145,7 @@ A later trial reused the verified UCX v1.22.0 image from Quay and built only the
 
 Earlier single-image runs also passed five-point ISL and MC sweeps with two prefills and one decode at TP=2, and with two prefills and two decodes at TP=1.
 
-## Current state
+## Standalone building blocks
 
 | Building block | Status |
 | --- | --- |

@@ -173,7 +173,7 @@ class WaldorfTest(unittest.TestCase):
 
     def test_combined_workflow_uses_the_upstream_image_and_deployed_tokenizer(self):
         self.build.unlink()
-        self.params = {"target_namespace": "test-ns", "seconds": 10, "workload_points": ["32:16:2"]}
+        self.params = {"target_namespace": "test-ns", "seconds": 10, "workload_points": ["32:16:2:180"]}
         model, revision = "org/model", "a" * 40
         task = "deploy_llm_d_pd"
         evidence = Path("inputs") / task / "deployment.json"
@@ -185,6 +185,7 @@ class WaldorfTest(unittest.TestCase):
         @contextmanager
         def fixture_job(job, namespace, pull_secret, directory, sources):
             self.assertEqual((namespace, pull_secret), ("test-ns", ""))
+            self.assertEqual(job["spec"]["activeDeadlineSeconds"], 1380)
             waldorf.prepare_job(job, {}, "")
             container, = job["spec"]["template"]["spec"]["containers"]
             self.assertEqual(container["image"], submit.GUIDELLM_IMAGE)
@@ -192,6 +193,7 @@ class WaldorfTest(unittest.TestCase):
                                                       submit.BENCHMARK_SCRIPT.read_text(), ENDPOINT])
             for key, value in (("model", model), ("tokenizer", model), ("tokenizer-revision", revision)):
                 self.assertEqual(container["args"][container["args"].index("--" + key) + 1], value)
+            self.assertEqual(container["args"][container["args"].index("--seconds") + 1], "180")
             self.assertIn({"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "release-hf", "key": "HF_TOKEN"}}},
                           container["env"])
             for kind, data in (("csv", CSV), ("html", HTML), ("json", RAW)):
@@ -203,6 +205,7 @@ class WaldorfTest(unittest.TestCase):
             submit.main()
         point = json.loads(Path("reports/point.json").read_text())
         self.assertEqual(point["tokenizer_revision"], revision)
+        self.assertEqual(point["seconds"], 180)
         self.assertEqual(point["image"], submit.GUIDELLM_IMAGE)
         self.assertEqual(Path("reports/benchmarks.json").read_bytes(), RAW)
 

@@ -2,7 +2,7 @@
 
 Crucible runs this deployment building block on `pirate` and installs llm-d into an existing namespace on the target cluster. A successful run returns the in-cluster HTTP endpoint and served model for a downstream benchmark and leaves the Helm release running. [Cross-cluster pod deploy](../cross-cluster-pod-deploy/README.md)
 
-The [combined root pack](../../README.md#deploy-and-benchmark-one-vllm-image) reuses these deployment tasks, runs the GuideLLM suite in the target namespace, and tears down its release after report collection.
+The root comparison pack reuses these deployment tasks for each image and transfer configuration, runs the GuideLLM suite in the target namespace, and tears down each release after report collection. [Run a comparison](../../README.md#run-a-comparison)
 
 At runtime, `llm_d_version` selects the upstream NVIDIA vLLM P/D guide by Git tag. The workflow downloads its `DisaggregatedSet`, ServiceAccount, router values, and release sidecar reference, then pulls the router chart version declared by that guide from GHCR. Crucible applies the per-role TP and replica counts, model and image, credentials, placement, and discovered RDMA resource to those files before Helm installs them as one release. `deployment.json` records the source tag, file hashes, router chart digest, and sidecar image. [Upstream v1.0.0 P/D guide](https://github.com/llm-d/llm-d/blob/v1.0.0/guides/pd-disaggregation/README.md)
 

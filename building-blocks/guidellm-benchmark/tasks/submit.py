@@ -44,12 +44,13 @@ def run_pirate(job, queue, timeout, directory, sources):
             sys.exit(f"Kueue returned no {filename} for {name}. Collected files: {files}")
 
 
-def run_point(params, number, *, deployment=None, evidence=None, endpoint_override=None):
+def run_point(params, number, *, deployment=None, evidence=None, endpoint_override=None, duration_override=None):
     if number < 1:
         raise ValueError("--point must be positive")
     point = next(islice(points(params), number - 1, None), None)
     if point is None:
         raise ValueError("--point exceeds the configured sweep")
+    seconds = duration_override if duration_override is not None else point.get("seconds", params["seconds"])
     model, tokenizer = params.get("model", ""), params.get("tokenizer", "")
     namespace = params.get("target_namespace", "")
     pull_secret = params.get("image_pull_secret", "")
@@ -84,9 +85,9 @@ def run_point(params, number, *, deployment=None, evidence=None, endpoint_overri
     args = [endpoint, "--output-dir", "/results", "--json-output", raw_name]
     for key, value in names.items():
         args.extend(["--" + key.replace("_", "-"), value])
-    for key, value in point.items():
-        args.extend(["--" + key, str(value)])
-    args.extend(["--seconds", str(params["seconds"])])
+    for key in AXES:
+        args.extend(["--" + key, str(point[key])])
+    args.extend(["--seconds", str(seconds)])
     for key, value in (("model", model), ("tokenizer", tokenizer), ("tokenizer-revision", tokenizer_revision)):
         if value:
             args.extend(["--" + key, value])
@@ -94,7 +95,7 @@ def run_point(params, number, *, deployment=None, evidence=None, endpoint_overri
     job = {
         "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name},
         "spec": {
-            "backoffLimit": 0, "activeDeadlineSeconds": params["seconds"] + 1200,
+            "backoffLimit": 0, "activeDeadlineSeconds": seconds + 1200,
             "ttlSecondsAfterFinished": 7200,
             "template": {"spec": {
                 "restartPolicy": "Never",
@@ -111,6 +112,8 @@ def run_point(params, number, *, deployment=None, evidence=None, endpoint_overri
     if not namespace and (pull_secret or KUBECONFIG.is_file()):
         sys.exit("Supply target_namespace for a Waldorf launch.")
     target = {"target_namespace": namespace} if namespace else {"queue": params["queue"]}
+    if deployment is not None:
+        Path("benchmark-job.json").write_text(json.dumps({"job": name}) + "\n")
     print(f"Point {number} {point}: submitting {name} to {namespace or params['queue']} using {image}",
           file=sys.stderr, flush=True)
     with tempfile.TemporaryDirectory(dir=".") as temp, ExitStack() as job_lifetime:
@@ -120,19 +123,21 @@ def run_point(params, number, *, deployment=None, evidence=None, endpoint_overri
         if namespace:
             job_lifetime.enter_context(waldorf_reports(job, namespace, pull_secret, directory, sources))
         else:
-            run_pirate(job, params["queue"], params["seconds"] + 3000, directory, sources)
+            run_pirate(job, params["queue"], seconds + 3000, directory, sources)
         canonical = report_paths(output_dir, {})
         canonical["json"] = output_dir / "benchmarks.json"
         for kind, path in canonical.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             sources[kind].replace(path)
         (output_dir / "outputs.json").write_text(json.dumps(names) + "\n")
-        metadata = {"point": number, **point, "seconds": params["seconds"], "endpoint": endpoint,
+        metadata = {"point": number, **point, "seconds": seconds, "endpoint": endpoint,
                     "is_sweep": "workload_points" in params or any(params.get(axis + "_values") for axis in AXES),
                     "image": image, "job": name, **target, "model": model, "tokenizer": tokenizer}
         if tokenizer_revision:
             metadata["tokenizer_revision"] = tokenizer_revision
         (output_dir / "point.json").write_text(json.dumps(metadata) + "\n")
+    if deployment is not None:
+        Path("benchmark-job.json").unlink()
     return {"job": name, **target}
 
 
